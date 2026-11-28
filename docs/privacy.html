@@ -14,20 +14,24 @@
   .sub { color: #5b6573; margin: 0 0 1.6em; }
   .card { background: #fff; border: 1px solid #e3e7ee; border-radius: 14px;
           padding: 22px 24px; margin: 0 0 18px; }
-  code { background: #eef1f6; padding: .1em .35em; border-radius: 4px; }
-  a { color: #0b62d6; }
+  /* Lange URLs duerfen umbrechen, sonst scrollt die Seite bei 320 px waagerecht
+     (WCAG 1.4.10 Reflow). */
+  a { color: #0b62d6; overflow-wrap: anywhere; }
+  /* Sichtbarer Tastaturfokus (WCAG 2.4.7). currentColor liegt bei 5,29:1
+     (hell) bzw. 8,52:1 (dunkel) und erfuellt damit auch 1.4.11. */
+  a:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
   hr { border: 0; border-top: 1px solid #e3e7ee; margin: 2.4em 0; }
   @media (prefers-color-scheme: dark) {
     body { color: #e6e9ef; background: #0d1117; }
     .card { background: #151b23; border-color: #263041; }
     .sub { color: #9aa6b6; }
-    code { background: #1d2633; }
     a { color: #6cb2ff; }
     hr { border-color: #263041; }
   }
 </style>
 </head>
 <body>
+<main>
 <h1>Datenschutz</h1>
 <p class="sub">Konsolen-Radar / PS5 Pro Search Agent · Stand: 13. November 2026</p>
 
@@ -91,7 +95,8 @@ oder die im Play-Store-Eintrag genannte Adresse.</p>
 
 <hr>
 
-<h1 id="en">Privacy Policy</h1>
+<section lang="en">
+<h2>Privacy Policy</h2>
 <p class="sub">Last updated: 13 November 2026</p>
 <div class="card">
   <p>The app collects <strong>no personal data</strong> and sends nothing to the
@@ -109,5 +114,7 @@ contacts, photos, microphone or accessibility access is requested. Data stays on
 the device until deleted or the app is uninstalled. The app is not directed at
 children.</p>
 <p>Contact: <a href="https://github.com/xsensenmannx/PS5PRoAgent/issues">repository issues</a>.</p>
+</section>
+</main>
 </body>
 </html>
