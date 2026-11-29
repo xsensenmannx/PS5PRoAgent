@@ -2057,6 +2057,45 @@ def _webhook_dedupe_datei():
     return os.path.join(_data_dir(),WEBHOOK_DEDUPE_FILE)
 
 
+def _webhook_dedupe_key(haendler,preis,restock=False):
+    """Schluessel eines Treffers: Haendler, Preis und Restock-Art."""
+    try: p=float(preis or 0)
+    except (TypeError,ValueError): p=0.0
+    return "%s\t%.2f\t%d" % (str(haendler or "?"),p,int(bool(restock)))
+
+
+def webhook_4xx(info):
+    """True, wenn die Zustellung an einer 4xx-Antwort scheiterte.
+
+    Nur dort sind URL oder Token falsch; ein zweiter Versuch wuerde denselben
+    Fehler wiederholen. Alles andere (Timeout, Verbindungsfehler, 5xx, gar
+    keine Antwort) gilt als wiederholbar.
+    """
+    return bool(re.match(r"^HTTP 4\d\d$",str(info or "")))
+
+
+def webhook_dedupe_freigeben(haendler,preis,restock=False):
+    """Anspruch zuruecknehmen, wenn die Zustellung wiederholbar scheiterte.
+
+    Der Anspruch soll nur einen *zugestellten* Treffer sperren. Nach einem
+    Timeout darf der naechste Scan denselben Treffer erneut melden; laeuft
+    dabei noch ein zweiter Sender, kann er doppelt melden - das ist deutlich
+    seltener als die zehn Minuten, die ein Timeout sonst sperrte.
+    """
+    key=_webhook_dedupe_key(haendler,preis,restock)
+    with _WEBHOOK_LOCK:
+        _WEBHOOK_SEEN.pop(key,None)
+        pfad=_webhook_dedupe_datei()
+        try:
+            with _Sperrdatei(pfad+".lock"):
+                daten=_json_lesen(pfad)
+                if isinstance(daten,dict) and key in daten:
+                    daten.pop(key,None)
+                    _json_schreiben(pfad,daten)
+        except (OSError,ValueError):
+            pass
+
+
 def webhook_dedupe(haendler,preis,restock=False,jetzt=None,cooldown=WEBHOOK_COOLDOWN):
     """True, wenn dieser Treffer noch nicht gemeldet wurde.
 
@@ -2067,10 +2106,7 @@ def webhook_dedupe(haendler,preis,restock=False,jetzt=None,cooldown=WEBHOOK_COOL
     Prozess-Cache wie bisher.
     """
     jetzt=time.time() if jetzt is None else jetzt
-    # Schluessel: Haendler, Preis und Restock-Art.
-    try: p=float(preis or 0)
-    except (TypeError,ValueError): p=0.0
-    key="%s\t%.2f\t%d" % (str(haendler or "?"),p,int(bool(restock)))
+    key=_webhook_dedupe_key(haendler,preis,restock)
     with _WEBHOOK_LOCK:
         pfad=_webhook_dedupe_datei()
         try:
@@ -2125,18 +2161,30 @@ def sende_webhook_alarm(r, settings, titel, text, tester=False, dedupe=True):
     ``dedupe=False`` uebernimmt die Outbox: sie hat den Treffer bereits
     persistent vorgemerkt und darf nicht an der gemeinsamen 10-Minuten-Sperre
     scheitern. App und Testalarm behalten die bisherige Dedupe-Regel.
+
+    Der Anspruch gilt erst nach erfolgreicher Zustellung: scheitert der
+    Versand wiederholbar (Timeout, Verbindungsfehler, 5xx), wird er sofort
+    freigegeben, und der naechste Scan meldet den Treffer erneut. Eine
+    4xx-Antwort behaelt ihn - dort stimmt die URL oder das Token nicht.
     """
     url=str(_setting(settings,"webhook_url","") or "").strip()
     if not url: return None
     preset=_setting(settings,"webhook_preset","")
     if preset not in WEBHOOK_PRESETS: preset=webhook_preset(url)
-    if dedupe and not tester and not webhook_dedupe(r.get("haendler"),r.get("preis"),
-                                                    bool(r.get("_restock"))):
+    haendler=r.get("haendler"); preis=r.get("preis")
+    restock=bool(r.get("_restock"))
+    anspruch=dedupe and not tester
+    if anspruch and not webhook_dedupe(haendler,preis,restock):
         return None
     ok,info=webhook_senden(url,preset,titel,text,r.get("url"))
+    # Der Anspruch gilt erst fuer einen zugestellten Treffer: nach Timeout,
+    # Verbindungsfehler oder 5xx wieder freigeben, damit der naechste Scan
+    # erneut melden darf. 4xx behaelt ihn (URL oder Token falsch).
+    if anspruch and not ok and not webhook_4xx(info):
+        webhook_dedupe_freigeben(haendler,preis,restock)
     # Ergebnis auch bei Fehler merken: der Dienst meldet damit genauso
     # sichtbar wie die App (SETUP zeigt "LETZTE ZUSTELLUNG").
-    webhook_status_merken(ok,info,r.get("haendler"))
+    webhook_status_merken(ok,info,haendler)
     return ok,info
 
 # ── Treffer-Verifikation ───────────────────────────────────────────

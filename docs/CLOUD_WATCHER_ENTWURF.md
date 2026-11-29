@@ -238,7 +238,9 @@ Schattenlauf zeigt, dass Traffic und Laufzeit im Rahmen bleiben.
    Cache erneut ab. Ergebnis `weg` oder `unbestaetigt` → kein Alarm, nur ein
    Log-Eintrag. Das kostet 2 Sekunden und ist der wichtigste Falschalarm-Filter.
 3. **Dedupe.** `sende_webhook_alarm()` nutzt `webhook_dedupe()`: gleicher Shop,
-   gleicher Preis, gleiche Art innerhalb von 10 Minuten → schweigen.
+   gleicher Preis, gleiche Art innerhalb von 10 Minuten → schweigen. Der
+   Anspruch gilt erst nach erfolgreicher Zustellung: Ein Timeout oder 5xx gibt
+   ihn wieder frei, ein 4xx (etwa eine falsche Webhook-URL) behält ihn.
 4. **Zustellung.** Ein Versuch, ein Retry nach 10 s (in `webhook_senden`
    enthalten). Schlägt es fehl, bleibt der Treffer als „offen“ markiert und
    wird in der nächsten Runde erneut versucht. At-least-once, nie ein

@@ -2672,6 +2672,91 @@ def webhook_tests():
         st = core.webhook_status_lesen() or {}
         check("Status: Alarm meldet Fehlschlag",
               (st.get("ok"), st.get("status")), (False, "HTTP 403"))
+
+        # B2: der Anspruch gilt erst nach erfolgreicher Zustellung. Ein
+        # Timeout darf den Treffer nicht zehn Minuten sperren, 4xx behaelt
+        # den Anspruch (URL oder Token falsch).
+        check("Alarm 4xx erkannt", core.webhook_4xx("HTTP 404"), True)
+        check("Alarm 5xx ist nicht 4xx", core.webhook_4xx("HTTP 503"), False)
+        check("Alarm Timeout ist nicht 4xx",
+              core.webhook_4xx("HTTPSConnectionPool: Read timed out"), False)
+        check("Alarm ohne Status ist nicht 4xx", core.webhook_4xx("HTTP 0"), False)
+
+        dedupe_pfad = os.path.join(tmp, core.WEBHOOK_DEDUPE_FILE)
+        schluessel = core._webhook_dedupe_key("MediaMarkt DE", 799.0)
+        treffer_b2 = {"haendler": "MediaMarkt DE", "preis": 799.0,
+                      "url": "https://shop/m"}
+        settings_b2 = {"webhook_url": "https://ntfy.sh/t"}
+        versuche = []
+        alt_send = core.webhook_senden
+
+        def fake_send(*a, **k):
+            return versuche.pop(0)
+
+        try:
+            core.webhook_senden = fake_send
+            core.reset_webhook_dedupe()
+            versuche[:] = [(False, "Read timed out")]
+            check("Alarm Timeout Rueckgabe",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X"),
+                  (False, "Read timed out"))
+            check("Alarm Timeout loescht Anspruch",
+                  schluessel in (core._json_lesen(dedupe_pfad) or {}), False)
+            versuche[:] = [(True, "HTTP 200")]
+            check("Alarm Timeout sperrt nicht",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X"),
+                  (True, "HTTP 200"))
+            check("Alarm Erfolg laesst Anspruch stehen",
+                  schluessel in (core._json_lesen(dedupe_pfad) or {}), True)
+            versuche[:] = [(True, "HTTP 200")]
+            check("Alarm Erfolg sperrt",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X"),
+                  None)
+
+            core.reset_webhook_dedupe()
+            versuche[:] = [(False, "HTTP 403")]
+            check("Alarm 4xx Rueckgabe",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X"),
+                  (False, "HTTP 403"))
+            check("Alarm 4xx behaelt Anspruch",
+                  schluessel in (core._json_lesen(dedupe_pfad) or {}), True)
+            versuche[:] = [(True, "HTTP 200")]
+            check("Alarm 4xx sperrt weiter",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X"),
+                  None)
+
+            core.reset_webhook_dedupe()
+            versuche[:] = [(False, "HTTP 503")]
+            check("Alarm 5xx Rueckgabe",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X"),
+                  (False, "HTTP 503"))
+            versuche[:] = [(True, "HTTP 200")]
+            check("Alarm 5xx sperrt nicht",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X"),
+                  (True, "HTTP 200"))
+
+            # Die Outbox merkt selbst vor und umgeht die Sperre (unveraendert).
+            core.reset_webhook_dedupe()
+            versuche[:] = [(True, "HTTP 200"), (True, "HTTP 200")]
+            check("Alarm ohne Dedupe erst",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X",
+                                           dedupe=False), (True, "HTTP 200"))
+            check("Alarm ohne Dedupe zweit",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X",
+                                           dedupe=False), (True, "HTTP 200"))
+
+            # Der Testalarm fragt die Dedupe gar nicht erst.
+            core.reset_webhook_dedupe()
+            versuche[:] = [(True, "HTTP 200"), (True, "HTTP 200")]
+            check("Testalarm ohne Anspruch erst",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X",
+                                           tester=True), (True, "HTTP 200"))
+            check("Testalarm ohne Anspruch zweit",
+                  core.sende_webhook_alarm(treffer_b2, settings_b2, "T", "X",
+                                           tester=True), (True, "HTTP 200"))
+        finally:
+            core.webhook_senden = alt_send
+            core.reset_webhook_dedupe()
     finally:
         with core._WEBHOOK_LOCK:
             core._WEBHOOK_SEEN.clear()
