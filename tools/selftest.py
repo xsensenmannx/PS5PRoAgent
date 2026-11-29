@@ -2735,6 +2735,45 @@ def deckel_tests():
           core.shop_deckel_fuer("DE", {"DE": None},
                                 {"status": "unavail", "preis": 899.99}), None)
 
+    # Anzeige: der Deckel-Badge folgt derselben Klippe wie die Klassifikation.
+    # Ein Treffer knapp ueber dem eigenen Limit (905 bei Deckel 900) wirkt
+    # damit nicht wie ein Fehler, sondern wie 918 EUR Regalpreis-Deckel.
+    check("Klippe Anzeige ohne Stand",
+          core.shop_deckel_aus_health(900.0, None), 900.0)
+    check("Klippe Anzeige aus Waechter-Status",
+          round(core.shop_deckel_aus_health(
+              900.0, {"status": "unavail", "preis": 899.99}), 2), 917.99)
+    check("Klippe Anzeige aus App-Health",
+          round(core.shop_deckel_aus_health(
+              900.0, {"last_status": "unavail", "preis": 899.99}), 2), 917.99)
+    check("Klippe Anzeige Regalpreis bleibt",
+          round(core.shop_deckel_aus_health(
+              900.0, {"status": "hit", "regal_preis": 899.99}), 2), 917.99)
+    check("Klippe Anzeige in_stock zaehlt nicht",
+          core.shop_deckel_aus_health(
+              900.0, {"status": "expensive", "preis": 1698.98}), 900.0)
+    check("Klippe Anzeige offen bleibt offen",
+          core.shop_deckel_aus_health(None, {"status": "unavail",
+                                            "preis": 899.99}), None)
+
+    regal = {"status": "unavail", "preis": 899.99}
+    badges = main.MainUI._badges(None, None, 900.0, "", regal)
+    check("Klippe Deckel-Badge angehoben", badges[1][0], "DECKEL 918 €")
+    check("Klippe Deckel-Badge ohne Stand",
+          main.MainUI._badges(None, None, 900.0)[1][0], "DECKEL 900 €")
+    check("Klippe Preis-Badge gruen mit Klippe",
+          main.MainUI._badges(905.0, 900.0, "", regal)[0][1],
+          main.PS1_GREEN)
+    check("Klippe Preis-Badge rot ohne Stand",
+          main.MainUI._badges(None, 905.0, 900.0)[0][1],
+          main.PS1_RED)
+    check("Klippe Preis-Badge deutlich teuer",
+          main.MainUI._badges(None, 950.0, 900.0, "", regal)[0][1],
+          main.PS1_RED)
+    check("Klippe Deckel-Badge AT",
+          main.MainUI._badges(None, None, 1000.0, "", regal)[1][0],
+          "DECKEL 1000 €")
+
     class _S:
         def __init__(self, d): self.d = d
         def get(self, k, d=None): return self.d.get(k, d)

@@ -49,6 +49,7 @@ from scan_core import (
     kurz_zeit, kurz_tag, event_zeile,
     tages_key, tages_label, offen_seit_text,
     preis_badge_text, deckel_badge_text, preis_unter_deckel,
+    shop_deckel_aus_health,
     erfolgs_fenster, erfolg_zeile, erfolg_offen_max, erfolg_letzte_scans,
     erfolg_abdeckung_text, ereignis_abdeckung_text,
     events as verlauf_events,
@@ -2525,8 +2526,15 @@ class MainUI(FloatLayout):
             if h.get("name")==shop: return str(h.get("land") or "DE")
         return "AT" if str(shop or "").upper().endswith(" AT") else "DE"
 
-    def _badges(self,preis,deckel,offen_seit=""):
-        """Drei kompakte Badges: Preis, Deckel und optional OFFEN SEIT."""
+    def _badges(self,preis,deckel,offen_seit="",eintrag=None):
+        """Drei kompakte Badges: Preis, Deckel und optional OFFEN SEIT.
+
+        ``eintrag`` ist der Health-Stand des Shops. Nennt er einen Regalpreis,
+        steht im Deckel-Badge der angehobene Wert (900 -> 918) und der Preis
+        faerbt sich wie in der Klassifikation - ein Treffer knapp ueber dem
+        eigenen Limit wirkt damit nicht wie ein Fehler.
+        """
+        deckel=shop_deckel_aus_health(deckel,eintrag)
         unter=preis_unter_deckel(preis,deckel)
         if unter is None:
             p_fg,p_bg=PS1_GREY,(0.10,0.11,0.13,1)
@@ -2701,7 +2709,8 @@ class MainUI(FloatLayout):
             shop=str(f.get("haendler") or "?")
             deckel=self._deckel(self._land_fuer_shop(shop))
             badges=self._badges(f.get("preis"),deckel,
-                                offen_seit_text(f.get("start")) if offen else "")
+                                offen_seit_text(f.get("start")) if offen else "",
+                                halle.get(shop))
             eintraege.append({
                 "farbe":erfolg_farbe(f),"text":erfolg_zeile(f),
                 "hell":offen,"detail":erfolg_abdeckung_text(f),
@@ -2756,7 +2765,8 @@ class MainUI(FloatLayout):
                 "farbe":PS1_GREEN if neu else PS1_SILVER,
                 "text":event_zeile(e),"hell":neu,"detail":detail,
                 "tag":tages_key(e.get("ts")),"aktiv":aktiv,
-                "badges":self._badges(e.get("preis"),deckel,offen_seit),
+                "badges":self._badges(e.get("preis"),deckel,offen_seit,
+                                      halle.get(shop)),
                 "on_tap":(lambda e=e: self._open_shop_detail(
                     e.get("haendler"),e.get("preis"),e.get("url"),
                     e.get("typ")=="verfuegbar")),

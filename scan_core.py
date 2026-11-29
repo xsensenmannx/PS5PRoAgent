@@ -1217,6 +1217,26 @@ def shop_deckel(deckel, beobachtet, toleranz=SHOP_DECKEL_TOLERANZ,
     return min(float(maximum), max(basis, preis * faktor))
 
 
+def shop_deckel_aus_health(deckel, eintrag):
+    """Deckel um die Preis-Klippe eines Shops anheben.
+
+    ``deckel`` ist bereits der Deckel seines Landes. Angehoben wird nur um den
+    Regalpreis (``regal_preis``, oder der letzte Preis bei ``unavail``): ein
+    ``in_stock``-Preis kann einen Marktplatz-Aufschlag tragen und darf den
+    Deckel nicht heben, sonst wuerden Scalper-Angebote zu Treffern. Ohne
+    Eintrag bleibt der Deckel, wie er ist. Der Status steht je nach Quelle in
+    ``status`` (Waechter) oder ``last_status`` (App-Health).
+    """
+    if not isinstance(eintrag, dict):
+        return deckel
+    regal = eintrag.get("regal_preis")
+    if regal is None:
+        status = str(eintrag.get("status") or eintrag.get("last_status") or "")
+        if status == "unavail":
+            regal = eintrag.get("preis")
+    return shop_deckel(deckel, regal)
+
+
 def shop_deckel_fuer(land, deckel, eintrag):
     """Deckel fuer einen Shop aus seinem beobachteten Regalpreis.
 
@@ -1225,13 +1245,7 @@ def shop_deckel_fuer(land, deckel, eintrag):
     ``in_stock``-Preis kann einen Marktplatz-Aufschlag tragen und darf den
     Deckel nicht heben, sonst wuerden Scalper-Angebote zu Treffern.
     """
-    grenze = preis_deckel(land, deckel)
-    if not isinstance(eintrag, dict):
-        return grenze
-    regal = eintrag.get("regal_preis")
-    if regal is None and str(eintrag.get("status") or "") == "unavail":
-        regal = eintrag.get("preis")
-    return shop_deckel(grenze, regal)
+    return shop_deckel_aus_health(preis_deckel(land, deckel), eintrag)
 
 def _read_capped(resp):
     """Liest hoechstens MAX_HTML_BYTES und meldet, ob die Antwort zu gross war."""
