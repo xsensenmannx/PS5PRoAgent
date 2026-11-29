@@ -1230,20 +1230,18 @@ def shop_deckel_aus_health(deckel, eintrag):
     if not isinstance(eintrag, dict):
         return deckel
     regal = eintrag.get("regal_preis")
-    if regal is None:
-        status = str(eintrag.get("status") or eintrag.get("last_status") or "")
-        if status == "unavail":
-            regal = eintrag.get("preis")
+    status = eintrag.get("status") or eintrag.get("last_status")
+    if regal is None and status == "unavail":
+        regal = eintrag.get("preis")
     return shop_deckel(deckel, regal)
 
 
 def shop_deckel_fuer(land, deckel, eintrag):
-    """Deckel fuer einen Shop aus seinem beobachteten Regalpreis.
+    """Deckel eines Shops: Landesdeckel plus seine Preis-Klippe.
 
-    Regalpreis ist der Preis, den der Shop selbst fuer die Konsole nennt,
-    waehrend sie nicht kaufbar ist (``status == unavail``). Ein
-    ``in_stock``-Preis kann einen Marktplatz-Aufschlag tragen und darf den
-    Deckel nicht heben, sonst wuerden Scalper-Angebote zu Treffern.
+    Was als Regalpreis zaehlt und warum ein Angebotspreis ihn nicht hebt,
+    steht in ``shop_deckel_aus_health``; hier kommt nur der Landesdeckel
+    dazu.
     """
     return shop_deckel_aus_health(preis_deckel(land, deckel), eintrag)
 
