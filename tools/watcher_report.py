@@ -49,6 +49,10 @@ ABNAHME_CANARY_MIN_TAGE = 2
 GUELTIGE_KLASSEN = ("hit", "expensive", "unavail", "unknown")
 # Je Shop hoechstens 5 % Challenge-/Fehler-Checks im gesamten Lauf.
 ABNAHME_SHOP_QUOTE_PCT = 5.0
+# Je Shop hoechstens 5 % unknown oder ohne Preis. Ein Check zaehlt einmal;
+# ein still kaputter Parser kann sonst mit lauter unknown-Checks die
+# Abdeckung fuellen.
+ABNAHME_PARSER_QUOTE_PCT = 5.0
 # Muss zu scan_core.preis_plausibel passen. Der Report bleibt bewusst
 # eigenstaendig und importiert den Scan-Kern nicht.
 MIN_PREIS = 550.0
@@ -282,6 +286,7 @@ def bericht(zeilen, kosten_monat=KOSTEN_MONAT):
     abdeckung = _abdeckung_stunden(checks, konfigurierte_shops)
     shop_takt = _takt_je_shop(checks_nach_shop, runde_zeilen, budget_zeilen)
     shop_qualitaet = _shop_qualitaet(checks_nach_shop)
+    parser_qualitaet = _parser_qualitaet(checks_nach_shop)
     wechsel = _wechsel_uebersicht(wechsel_zeilen)
     preise = _preis_telemetrie(checks)
     ms = [max(0.0, _zahl(daten.get("ms"))) for daten in checks]
@@ -340,6 +345,7 @@ def bericht(zeilen, kosten_monat=KOSTEN_MONAT):
         "abdeckung_stunden": abdeckung,
         "shop_takt": shop_takt,
         "shop_qualitaet": shop_qualitaet,
+        "parser_qualitaet": parser_qualitaet,
         "wechsel": wechsel,
         "alarm_canary": _alarm_canary(alarm_canary_zeilen),
         "preis_telemetrie": preise,
@@ -817,6 +823,56 @@ def _shop_qualitaet(checks_nach_shop):
     return daten
 
 
+def _parser_qualitaet(checks_nach_shop):
+    """Unknown- und Preisausfall je Shop.
+
+    ``unknown`` belegt fuer die Abdeckung eine Beobachtung, kann aber auch
+    ein still kaputter Parser sein. Deshalb wird je Shop der Anteil der
+    Checks begrenzt, die ``unknown`` sind oder keinen parsebaren Preis
+    haben. Ein Check zaehlt nur einmal, auch wenn beides zutrifft.
+    """
+    daten = {}
+    for shop, checks in checks_nach_shop.items():
+        gesamt = len(checks)
+        unknown = 0
+        ohne_preis = 0
+        verdacht = 0
+        for pruefung in checks:
+            ist_unknown = str(pruefung.get("klass") or "") == "unknown"
+            preis = pruefung.get("preis")
+            fehlt = preis is None
+            if not fehlt:
+                try:
+                    float(preis)
+                except (TypeError, ValueError):
+                    fehlt = True
+            if ist_unknown:
+                unknown += 1
+            if fehlt:
+                ohne_preis += 1
+            if ist_unknown or fehlt:
+                verdacht += 1
+        quote = 100.0 * verdacht / gesamt if gesamt else None
+        unknown_quote = 100.0 * unknown / gesamt if gesamt else None
+        ohne_preis_quote = 100.0 * ohne_preis / gesamt if gesamt else None
+        daten[shop] = {
+            "checks": gesamt,
+            "unknown": unknown,
+            "ohne_preis": ohne_preis,
+            "verdacht": verdacht,
+            "quote": round(quote, 2) if quote is not None else None,
+            "unknown_quote": round(unknown_quote, 2)
+            if unknown_quote is not None else None,
+            "ohne_preis_quote": round(ohne_preis_quote, 2)
+            if ohne_preis_quote is not None else None,
+            "bestanden": (
+                quote is not None
+                and quote < ABNAHME_PARSER_QUOTE_PCT
+            ),
+        }
+    return daten
+
+
 def _abnahme(daten):
     """Feste Bestanden-Kriterien fuer den 48-h-Lauf.
 
@@ -839,6 +895,10 @@ def _abnahme(daten):
     und Fehler sind darin enthalten. Damit faellt ein dauerhaft geblockter
     Shop durch, auch wenn andere Shops die Stunden fuellen. Abdeckung und
     Beobachtungszeit zaehlen nur gueltige Bestandsbeobachtungen.
+    Zusaetzlich muss je Shop der Anteil der Checks, die ``unknown`` sind oder
+    keinen Preis haben, unter 5 % liegen; ein Check zaehlt einmal. Sonst
+    koennte ein still kaputter Parser mit lauter ``unknown``-Checks die
+    Abdeckung fuellen und trotzdem bestehen.
     """
     ab = daten.get("abdeckung_stunden") or {}
     tage = list(ab.get("tage") or [])
@@ -969,6 +1029,35 @@ def _abnahme(daten):
         for name, e in sorted(qualitaet.items())
     ]
 
+    parser = daten.get("parser_qualitaet") or {}
+    parser_ok = bool(parser) and all(
+        bool(e.get("bestanden")) for e in parser.values()
+    )
+    if parser:
+        max_parser = max(float(e.get("quote") or 0.0)
+                         for e in parser.values())
+        parser_wert = (
+            "max. %.2f %% unknown/ohne Preis (%d Shops)"
+            % (max_parser, len(parser))
+        )
+    else:
+        parser_wert = "keine Shops"
+    parser_detail = [
+        "%s: unknown %d (%.2f %%), ohne Preis %d (%.2f %%), "
+        "zusammen %d/%d (%.2f %%)"
+        % (
+            name,
+            int(e.get("unknown") or 0),
+            float(e.get("unknown_quote") or 0.0),
+            int(e.get("ohne_preis") or 0),
+            float(e.get("ohne_preis_quote") or 0.0),
+            int(e.get("verdacht") or 0),
+            int(e.get("checks") or 0),
+            float(e.get("quote") or 0.0),
+        )
+        for name, e in sorted(parser.items())
+    ]
+
     kriterien = [
         {"name": "abdeckung", "label": "Abdeckung",
          "ok": abdeckung_ok, "wert": abdeckung_wert,
@@ -979,6 +1068,11 @@ def _abnahme(daten):
          "ok": qualitaet_ok, "wert": qualitaet_wert,
          "soll": "< %.1f %% ungueltig je Shop" % ABNAHME_SHOP_QUOTE_PCT,
          "detail": qualitaet_detail},
+        {"name": "parser_qualitaet", "label": "Unknown/Preis",
+         "ok": parser_ok, "wert": parser_wert,
+         "soll": "< %.1f %% unknown/ohne Preis je Shop"
+                 % ABNAHME_PARSER_QUOTE_PCT,
+         "detail": parser_detail},
         {"name": "uebersprungen", "label": "Uebersprungen",
          "ok": ueber_ok, "wert": ueber_wert,
          "soll": "< %.1f %%" % ABNAHME_UEBERSPRUNGEN_PCT},
@@ -1010,7 +1104,8 @@ def _abnahme_text(abnahme):
             % ("ok" if k.get("ok") else "FEHLT", k.get("label"),
                k.get("wert"), k.get("soll"))
         )
-        if k.get("name") in ("abdeckung", "shop_qualitaet", "canary"):
+        if k.get("name") in ("abdeckung", "shop_qualitaet",
+                             "parser_qualitaet", "canary"):
             for detail in k.get("detail") or []:
                 zeilen.append("      " + detail)
     if abnahme.get("fehlgeschlagen"):

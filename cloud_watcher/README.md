@@ -397,10 +397,11 @@ python tools/watcher_report.py --dir cloud_watcher/data
 docker compose exec watcher python tools/watcher_report.py --dir /data --json
 ```
 
-Der Report beginnt mit der **Abnahme des 48-h-Laufs**: sechs Kriterien.
+Der Report beginnt mit der **Abnahme des 48-h-Laufs**: sieben Kriterien.
 Abdeckung je Kalendertag und je Shop (jede erwartete Stunde mindestens ein
 gültiger Check, Randtage mit ihrem tatsächlichen Fenster, größte Lücke je
 Shop und über alle Shops höchstens 5 Minuten), Shop-Quote (Ungültig-Anteil
+je Shop), Unknown-/Preis-Quote (Anteil `unknown` oder ohne parsebaren Preis
 je Shop), höchstens
 5 % übersprungene fällige Shops, kein volles Minutenbudget, mindestens ein
 erfolgreicher Alarm-Canary je Kalendertag (mehrere Läufe am selben Tag sind
@@ -408,10 +409,14 @@ erlaubt) und keine stillen Shops. Abdeckung und
 Beobachtungszeit zählen nur gültige Bestandsbeobachtungen (`hit`,
 `expensive`, `unavail`, `unknown`); je Shop müssen Challenge-/Fehlerquote und
 der Anteil ungültiger Checks (inklusive `chance`; Challenge und Fehler sind
-darin enthalten) unter 5 % liegen. Die Challenge-/Fehlerquote steht getrennt
-daneben. Die Entscheidung nutzt den ungerundeten Wert; angezeigt werden zwei
-Nachkommastellen. Eine eigene Sitzungsprüfung entfällt: Die Lückengrenze von
-5 Minuten ist strenger als „eine Sitzung“ und deckt sie ab. Oben steht `BESTANDEN` oder
+darin enthalten) unter 5 % liegen. Zusätzlich muss je Shop der Anteil der
+Checks, die `unknown` sind oder keinen parsebaren Preis haben, unter 5 %
+liegen; ein Check zählt dabei nur einmal. So fällt ein still kaputter Parser
+durch, auch wenn `unknown` für die Abdeckung als gültig zählt. Die
+Challenge-/Fehlerquote steht getrennt daneben. Die Entscheidung nutzt den
+ungerundeten Wert; angezeigt werden zwei Nachkommastellen. Eine eigene
+Sitzungsprüfung entfällt: Die Lückengrenze von 5 Minuten ist strenger als
+„eine Sitzung“ und deckt sie ab. Oben steht `BESTANDEN` oder
 `NICHT BESTANDEN`; `--json` liefert dasselbe als `abnahme.bestanden` und
 `abnahme.fehlgeschlagen`.
 

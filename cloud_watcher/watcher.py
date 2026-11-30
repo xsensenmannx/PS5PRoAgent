@@ -2037,6 +2037,12 @@ def status_daten(zustand, konfig, jetzt, tz, budget_verbraucht=0):
         "letzte_runde": round(
             _outbox_float(zustand.get("letzte_runde"), 0.0), 3
         ),
+        "angelegt": round(
+            _outbox_float(zustand.get("angelegt"), 0.0), 3
+        ),
+        "letzte_pruefung": round(
+            _outbox_float(zustand.get("letzte_pruefung"), 0.0), 3
+        ),
         "schatten": schatten_aktiv(zustand, jetzt, konfig.shadow),
         "schatten_bis": _outbox_float(zustand.get("schatten_bis"), 0.0),
         "outbox": outbox_stand(zustand),
@@ -2468,6 +2474,8 @@ def main(argv=None):
 
                 zustand["runden"] = int(zustand.get("runden") or 0) + 1
                 zustand["letzte_runde"] = jetzt_nach
+                if ergebnisse:
+                    zustand["letzte_pruefung"] = jetzt_nach
                 try:
                     zustand_speichern(pfad, zustand)
                 except Exception as e:

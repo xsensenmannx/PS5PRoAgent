@@ -144,6 +144,29 @@ def check(name, got, want):
         FAILS.append(name)
 
 
+def _kanal(c):
+    """sRGB-Kanal auf 0..1 begrenzen und linearisieren."""
+    c = max(0.0, min(1.0, float(c)))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def kontrast(fg, bg):
+    """WCAG-Kontrastverhaeltnis; akzeptiert RGB- und RGBA-Tupel."""
+    def lum(c):
+        return (0.2126 * _kanal(c[0]) + 0.7152 * _kanal(c[1])
+                + 0.0722 * _kanal(c[2]))
+    a, b = lum(fg), lum(bg)
+    if a < b:
+        a, b = b, a
+    return (a + 0.05) / (b + 0.05)
+
+
+def kontrast_pruefung(name, fg, bg, minimum):
+    """Ein Farbpaar gegen die Schwelle; der Ist-Wert steht im Testnamen."""
+    wert = kontrast(fg, bg)
+    check(f"{name} ({wert:.2f}:1 >= {minimum:g}:1)", wert >= minimum, True)
+
+
 HTML_PARSER = ("<html><head><title>PlayStation 5 Pro 2 TB</title></head>"
                "<body>PlayStation 5 Pro 2 TB · Auf Lager</body></html>")
 HTML_UNAVAIL = ("<html><head><title>PlayStation 5 Pro 2 TB</title></head>"
@@ -704,6 +727,104 @@ def service_tests():
         finally:
             core.set_data_dir(alt_dir)
             shutil.rmtree(tmp_bg, ignore_errors=True)
+
+    # Hinweis, wenn der Hintergrunddienst lebt, aber nicht mehr scannt.
+    jetzt = 5000.0
+    check("BG Luecke frisch",
+          core.bg_scan_luecke({"ts": jetzt - 100, "intervall": 900}, jetzt),
+          None)
+    check("BG Luecke genau drei Takte",
+          core.bg_scan_luecke({"ts": jetzt - 2700, "intervall": 900}, jetzt),
+          None)
+    check("BG Luecke ueber drei Takte",
+          core.bg_scan_luecke({"ts": jetzt - 2701, "intervall": 900}, jetzt),
+          {"alter": 2701, "grund": ""})
+    check("BG Luecke Heissrunde zaehlt",
+          core.bg_scan_luecke({"ts": jetzt - 9000, "hot_ts": jetzt - 60,
+                               "intervall": 900}, jetzt), None)
+    check("BG Luecke ohne Scan",
+          core.bg_scan_luecke({"wach_ts": jetzt}, jetzt), None)
+    check("BG Luecke Takt aus Status",
+          core.bg_scan_luecke({"ts": jetzt - 1200, "intervall": 900},
+                              jetzt, 300), None)
+    check("BG Luecke Takt nie unter 15 Minuten",
+          core.bg_scan_luecke({"ts": jetzt - 1200}, jetzt, 300), None)
+    check("BG Luecke nennt Pausegrund",
+          core.bg_scan_luecke({"ts": jetzt - 4000, "intervall": 900,
+                               "pausiert": "KEIN WLAN"}, jetzt),
+          {"alter": 4000, "grund": "KEIN WLAN"})
+
+    tmp_hinweis = tempfile.mkdtemp(prefix="ps5pro-bghinweis-")
+    alt_hinweis = core.data_dir()
+    try:
+        core.set_data_dir(tmp_hinweis)
+        pfad = os.path.join(tmp_hinweis, core.BG_STATUS_FILE)
+
+        class _BGUI:
+            auto_interval = 900
+            _bg_luecke = None
+            _bg_luecke_at = 0.0
+            def _bg_alter_text(self, ts):
+                return main.MainUI._bg_alter_text(self, ts)
+
+        with open(pfad, "w", encoding="utf-8") as f:
+            json.dump({"ts": time.time(), "intervall": 900}, f)
+        check("BG Hinweis nur bei Luecke",
+              main.MainUI._bg_luecke_text(_BGUI()), None)
+
+        with open(pfad, "w", encoding="utf-8") as f:
+            json.dump({"ts": time.time() - 8000, "intervall": 900}, f)
+        check("BG Hinweis bei Luecke",
+              main.MainUI._bg_luecke_text(_BGUI()),
+              "BG SEIT 2H OHNE SCAN")
+    finally:
+        core.set_data_dir(alt_hinweis)
+        shutil.rmtree(tmp_hinweis, ignore_errors=True)
+
+    # Der Webhook ist der Alarmkanal: die Fuenfer-Grenze gilt nur fuer die
+    # Meldungen des Handys.
+    if not os.environ.get("ANDROID_PRIVATE"):
+        import service as svc
+        tmp_runde = tempfile.mkdtemp(prefix="ps5pro-runde-")
+        alt_runde = core.data_dir()
+        haendler = [{"name": "S%d DE" % i, "land": "DE"} for i in range(7)]
+        treffer = [{"haendler": h["name"], "preis": 799.0, "klass": "hit",
+                    "url": "https://shop/%d" % i, "avail_state": "in_stock"}
+                   for i, h in enumerate(haendler)]
+        gemeldet, gesendet = [], []
+
+        class _H:
+            def get_last(self, n): return None
+            def get_tief(self, n): return None
+            def get_verfuegbar(self, n): return None
+            def update(self, rs, persist=True): pass
+
+        alt_core = (core.scan_alle, core.verify_treffer, core.alarm_erlaubt,
+                    core.alarm_ereignis, core.History, core.sende_webhook_alarm)
+        alt_meld = (svc._benachrichtige, svc._benachrichtige_summary)
+        try:
+            core.set_data_dir(tmp_runde)
+            core.scan_alle = lambda h, d: list(treffer)
+            core.verify_treffer = lambda h, r: None
+            core.alarm_erlaubt = lambda r, t, s: True
+            core.alarm_ereignis = lambda r, l, v: "new"
+            core.History = _H
+            core.sende_webhook_alarm = lambda r, s, t, x, **k: gesendet.append(r["haendler"])
+            svc._benachrichtige = lambda t, x, u=None: gemeldet.append(t)
+            svc._benachrichtige_summary = lambda n: None
+            svc._runde(haendler, {"auto_scan": True, "notify": True,
+                                  "webhook_url": "https://ntfy.sh/t"})
+        finally:
+            core.set_data_dir(alt_runde)
+            shutil.rmtree(tmp_runde, ignore_errors=True)
+            (core.scan_alle, core.verify_treffer, core.alarm_erlaubt,
+             core.alarm_ereignis, core.History, core.sende_webhook_alarm) = alt_core
+            svc._benachrichtige, svc._benachrichtige_summary = alt_meld
+        check("BG Webhook alle sieben Treffer", len(gesendet), 7)
+        check("BG Meldungen hoechstens fuenf", len(gemeldet), 5)
+        check("BG Alarmtext Restock",
+              svc._alarm_text({"haendler": "A DE", "_restock": True}),
+              ("PS5 Pro 2 TB: wieder verfuegbar", "A DE - wieder verfuegbar"))
 
     check("neuer treffer ohne vorgabe", core.ist_neuer_treffer(799.0, None), True)
     check("gleicher preis ist nicht neu", core.ist_neuer_treffer(799.0, 799.0), False)
@@ -1779,6 +1900,64 @@ def events_journal_tests():
         with open(os.path.join(ptmp, core.EVENTS_FILE), encoding="utf-8") as f:
             check("Parallel JSONL Zeilen", len([z for z in f if z.strip()]), 40)
 
+        # Windows meldet den Create/Delete-Race der Lock-Datei sporadisch als
+        # PermissionError(13) ohne winerror. Der Zweig haengt an
+        # core._IS_WINDOWS; hier wird er auf jeder Plattform durchgespielt,
+        # damit auch die Linux-CI ihn sieht.
+        core.set_data_dir(ptmp)
+        core.reset_events()
+        ev_lock = core.Events()
+        ev_lock.clear()
+        echter_open = os.open
+        echt_windows = core._IS_WINDOWS
+        try:
+            core._IS_WINDOWS = True
+            lock_fehler = {"n": 0}
+
+            def open_mit_lock_race(pfad, flags, mode=0o777, *args, **kwargs):
+                if pfad == ev_lock._lock_path and lock_fehler["n"] == 0:
+                    lock_fehler["n"] += 1
+                    raise PermissionError(13, "Permission denied", pfad)
+                return echter_open(pfad, flags, mode, *args, **kwargs)
+
+            os.open = open_mit_lock_race
+            check("Journal Lock EACCES transient", ev_lock.add({
+                "typ": "verfuegbar", "haendler": "LockRace",
+                "ts": "2026-11-23T20:00:00", "i": 0}), True)
+            os.open = echter_open
+            # Der Fehler muss wirklich ausgeloest worden sein, sonst prueft
+            # der Test nur den ungestoerten Pfad.
+            check("Journal Lock EACCES ausgeloest", lock_fehler["n"], 1)
+            check("Journal Lock EACCES kein Lock",
+                  os.path.exists(ev_lock._lock_path), False)
+            check("Journal Lock EACCES Eintrag", len(ev_lock.all()), 1)
+
+            # Dauerhafter Rechtefehler: add() gibt nach der Schonfrist auf,
+            # statt den vollen Lock-Timeout abzuwarten.
+            rechte_fehler = {"n": 0}
+
+            def open_ohne_recht(pfad, flags, mode=0o777, *args, **kwargs):
+                if pfad == ev_lock._lock_path:
+                    rechte_fehler["n"] += 1
+                    raise PermissionError(13, "Permission denied", pfad)
+                return echter_open(pfad, flags, mode, *args, **kwargs)
+
+            os.open = open_ohne_recht
+            start = time.time()
+            check("Journal Lock EACCES dauerhaft", ev_lock.add({
+                "typ": "verfuegbar", "haendler": "LockRace",
+                "ts": "2026-11-23T20:00:00", "i": 1}), False)
+            dauer = time.time() - start
+            check("Journal Lock EACCES begrenzt",
+                  dauer < core.EVENTS_LOCK_TIMEOUT / 2, True)
+            check("Journal Lock EACCES dauerhaft versucht",
+                  rechte_fehler["n"] > 1, True)
+            check("Journal Lock EACCES dauerhaft kein Eintrag",
+                  len(ev_lock.all()), 1)
+        finally:
+            os.open = echter_open
+            core._IS_WINDOWS = echt_windows
+
         # LEEREN wirkt auch auf eine zweite Instanz, ohne Altes zurueckzuholen.
         core.set_data_dir(tmp)
         core.reset_events()
@@ -2074,13 +2253,15 @@ def v13_tests():
 
     main_q = open(os.path.join(ROOT, "main.py"), encoding="utf-8").read()
     svc_q = open(os.path.join(ROOT, "service.py"), encoding="utf-8").read()
-    check("App sendet Webhook", "sende_webhook_alarm" in main_q, True)
+    check("App liefert Alarme ueber die Outbox",
+          ("outbox_einreihen" in main_q and "outbox_drain" in main_q), True)
     check("App verifiziert Treffer", "verify_treffer(futs[f]" in main_q, True)
     check("App zeigt Verifikation", "VERIFIKATION" in main_q, True)
     check("App hat Schnellscan", "SCHNELLSCAN" in main_q, True)
     check("App teilt Health-Export", "health_export_json" in main_q, True)
     check("Health-Export Knopf", "JSON TEILEN" in main_q, True)
-    check("Dienst sendet Webhook", "sende_webhook_alarm" in svc_q, True)
+    check("Dienst liefert Alarme ueber die Outbox",
+          ("outbox_einreihen" in svc_q and "outbox_drain" in svc_q), True)
     check("Dienst verifiziert Treffer", "verify_treffer" in svc_q, True)
 
 
@@ -2764,6 +2945,119 @@ def webhook_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def phone_outbox_tests():
+    """Zustell-Outbox der App: vormerken, senden, mit Backoff wiederholen."""
+    ordner = tempfile.mkdtemp(prefix="ps5phoneoutbox_")
+    alt_dir = core.data_dir()
+    settings = {"webhook_url": "https://ntfy.sh/t"}
+    jetzt = 10000.0
+
+    def treffer(preis=799.0, shop="MediaMarkt DE"):
+        return {"haendler": shop, "preis": preis, "url": "https://shop/m"}
+
+    def eintraege():
+        return core.outbox_normalisieren(
+            core._json_lesen(core._outbox_datei()))["items"]
+
+    def erfolg(r, s, t, x):
+        return True, "HTTP 200"
+
+    def timeout(r, s, t, x):
+        return False, "Read timed out"
+
+    try:
+        core.set_data_dir(ordner)
+        core.reset_webhook_dedupe(); core.reset_outbox()
+
+        item = core.outbox_einreihen(treffer(), "T", "X", jetzt=jetzt)
+        check("Outbox reiht ein", (item or {}).get("status"), "pending")
+        check("Outbox offen", core.outbox_stand()["offen"], 1)
+        check("Outbox doppelt gesperrt",
+              core.outbox_einreihen(treffer(), "T", "X", jetzt=jetzt + 60), None)
+
+        res = core.outbox_drain(settings, jetzt=jetzt, sender=erfolg)
+        check("Outbox drain sendet", res, {"versucht": 1, "gesendet": 1})
+        check("Outbox nach Erfolg leer", core.outbox_stand()["offen"], 0)
+        check("Outbox merkt sent", eintraege()[0]["status"], "sent")
+        check("Outbox Erfolg zaehlt Versuch", eintraege()[0]["attempts"], 1)
+
+        # Timeout: bleibt offen, Backoff 30 s, dann 120 s.
+        core.reset_webhook_dedupe()
+        core.outbox_einreihen(treffer(805.0), "T", "X", jetzt=jetzt)
+        res = core.outbox_drain(settings, jetzt=jetzt, sender=timeout)
+        check("Outbox Timeout versucht", res, {"versucht": 1, "gesendet": 0})
+        offen = [i for i in eintraege() if i["status"] == "pending"][0]
+        check("Outbox Timeout bleibt offen", offen["attempts"], 1)
+        check("Outbox Backoff 30 s", offen["next_ts"], jetzt + 30)
+        check("Outbox nicht vor faellig",
+              core.outbox_drain(settings, jetzt=jetzt + 29, sender=timeout),
+              {"versucht": 0, "gesendet": 0})
+        core.outbox_drain(settings, jetzt=jetzt + 30, sender=timeout)
+        offen = [i for i in eintraege() if i["status"] == "pending"][0]
+        check("Outbox zweiter Versuch", offen["attempts"], 2)
+        check("Outbox Backoff 120 s", offen["next_ts"], jetzt + 150)
+
+        # 4xx und Konfigfehler sind endgueltig.
+        core.reset_webhook_dedupe()
+        core.outbox_einreihen(treffer(810.0), "T", "X", jetzt=jetzt)
+        core.outbox_drain(settings, jetzt=jetzt,
+                          sender=lambda *a: (False, "HTTP 403"))
+        gesperrt = [i for i in eintraege() if i["price"] == 810.0][0]
+        check("Outbox 4xx endgueltig", gesperrt["status"], "failed")
+        check("Outbox 4xx Grund", gesperrt["failed_grund"], "http_4xx")
+
+        core.reset_webhook_dedupe()
+        core.outbox_einreihen(treffer(815.0), "T", "X", jetzt=jetzt)
+        core.outbox_drain(settings, jetzt=jetzt,
+                          sender=lambda *a: (False, "nur HTTPS"))
+        gesperrt = [i for i in eintraege() if i["price"] == 815.0][0]
+        check("Outbox Konfigfehler endgueltig", gesperrt["failed_grund"], "config")
+
+        # Zu alter Treffer verfaellt, statt spaeter zu kommen.
+        core.reset_webhook_dedupe()
+        core.outbox_einreihen(treffer(820.0), "T", "X", jetzt=jetzt)
+        gerufen = []
+        core.outbox_drain(settings, jetzt=jetzt + core.OUTBOX_MAX_AGE_HIT + 1,
+                          sender=lambda *a: gerufen.append(a) or (True, "HTTP 200"))
+        alt = [i for i in eintraege() if i["price"] == 820.0][0]
+        check("Outbox alter Treffer verfaellt", alt["status"], "expired")
+        check("Outbox alter Treffer nicht gesendet", gerufen, [])
+
+        # Absturz mitten im Versand: sending wird nach der Karenz wiederholt.
+        box = core.outbox_normalisieren(core._json_lesen(core._outbox_datei()))
+        box["items"].append({"id": "ob_haengt", "created": jetzt, "next_ts": jetzt,
+                             "attempts": 2, "status": "sending",
+                             "shop": "Otto DE", "event": "new", "price": 830.0,
+                             "last_attempt_ts": jetzt - 400})
+        core._json_schreiben(core._outbox_datei(), box)
+        core.outbox_drain(settings, jetzt=jetzt, sender=erfolg)
+        haengt = [i for i in eintraege() if i["id"] == "ob_haengt"][0]
+        check("Outbox sending wiederholt", haengt["status"], "sent")
+        check("Outbox sending zaehlt", haengt["attempts"], 3)
+
+        # Volle Outbox nimmt nichts mehr auf (Grenze statt Wachstum).
+        core.reset_webhook_dedupe(); core.reset_outbox()
+        box = {"items": [{"id": "ob_%d" % i, "status": "pending", "created": jetzt,
+                           "next_ts": jetzt + 3600, "attempts": 0,
+                           "shop": "S%d DE" % i}
+                          for i in range(core.OUTBOX_MAX_ACTIVE)], "gesamt": 20}
+        core._json_schreiben(core._outbox_datei(), box)
+        check("Outbox voll nimmt nichts",
+              core.outbox_einreihen(treffer(840.0), "T", "X", jetzt=jetzt), None)
+
+        # Regel: wiederholbar oder endgueltig.
+        check("Outbox 408 wiederholbar", core.webhook_wiederholbar("HTTP 408"), True)
+        check("Outbox 429 wiederholbar", core.webhook_wiederholbar("HTTP 429"), True)
+        check("Outbox 404 endgueltig", core.webhook_wiederholbar("HTTP 404"), False)
+        check("Outbox Timeout wiederholbar",
+              core.webhook_wiederholbar("Read timed out"), True)
+        check("Outbox HTTPS endgueltig", core.webhook_wiederholbar("nur HTTPS"), False)
+    finally:
+        core.reset_outbox(); core.reset_webhook_dedupe()
+        core.set_data_dir(alt_dir)
+        shutil.rmtree(ordner, ignore_errors=True)
+
+
 def deckel_tests():
     """Preis-Deckel je Land: AT darf einen eigenen Wert haben."""
     check("Deckel Zahl", core.preis_deckel("DE", 900.0), 900.0)
@@ -2842,22 +3136,87 @@ def deckel_tests():
                                             "preis": 899.99}), None)
 
     regal = {"status": "unavail", "preis": 899.99}
-    badges = main.MainUI._badges(None, None, 900.0, "", regal)
+    klippe = core.shop_deckel_aus_health(900.0, regal)
+    badges = main.MainUI._badges(None, None, klippe)
     check("Klippe Deckel-Badge angehoben", badges[1][0], "DECKEL 918 €")
     check("Klippe Deckel-Badge ohne Stand",
           main.MainUI._badges(None, None, 900.0)[1][0], "DECKEL 900 €")
     check("Klippe Preis-Badge gruen mit Klippe",
-          main.MainUI._badges(905.0, 900.0, "", regal)[0][1],
-          main.PS1_GREEN)
+          main.MainUI._badges(None, 905.0, klippe)[0][1],
+          main.PS1_BADGE_OK_TXT)
     check("Klippe Preis-Badge rot ohne Stand",
           main.MainUI._badges(None, 905.0, 900.0)[0][1],
-          main.PS1_RED)
+          main.PS1_BADGE_HIGH_TXT)
     check("Klippe Preis-Badge deutlich teuer",
-          main.MainUI._badges(None, 950.0, 900.0, "", regal)[0][1],
-          main.PS1_RED)
+          main.MainUI._badges(None, 950.0, klippe)[0][1],
+          main.PS1_BADGE_HIGH_TXT)
     check("Klippe Deckel-Badge AT",
-          main.MainUI._badges(None, None, 1000.0, "", regal)[1][0],
+          main.MainUI._badges(None, None,
+                              core.shop_deckel_aus_health(1000.0, regal))[1][0],
           "DECKEL 1000 €")
+
+    # Regalpreis im Health-Stand: App und Dienst klassifizieren damit dieselbe
+    # Grenze wie der Waechter, und der Deckel-Badge zeigt den angehobenen Wert.
+    ordner = tempfile.mkdtemp(prefix="ps5klippe_")
+    alt_dir = core.data_dir()
+    laender = {"DE": 900.0, "AT": 1000.0}
+
+    class _DeckelUI:
+        def _deckel(self, land): return core.preis_deckel(land, laender)
+
+    try:
+        core.set_data_dir(ordner)
+        core.reset_health()
+        h = core.health()
+        h.record({"haendler": "PS Direct DE", "klass": "unavail", "preis": 899.99})
+        h.record({"haendler": "PS Direct DE", "klass": "hit", "preis": 905.0})
+        stand = h.all()["PS Direct DE"]
+        check("Health Regalpreis aus unavail", stand.get("regal_preis"), 899.99)
+        check("Health Regalpreis bleibt beim Treffer",
+              round(float(stand.get("regal_preis") or 0), 2), 899.99)
+        h.record({"haendler": "Amazon DE", "klass": "unavail"})
+        check("Health Regalpreis ohne Preis",
+              "regal_preis" in (h.all()["Amazon DE"]), False)
+
+        deckel_shop = core.deckel_je_shop(
+            [{"name": "PS Direct DE", "land": "DE"},
+             {"name": "Amazon DE", "land": "DE"},
+             {"name": "Cyberport AT", "land": "AT"}], laender, h.all())
+        check("Deckel je Shop mit Klippe",
+              round(deckel_shop["PS Direct DE"], 2), 917.99)
+        check("Deckel je Shop ohne Stand", deckel_shop["Amazon DE"], 900.0)
+        check("Deckel je Shop AT", deckel_shop["Cyberport AT"], 1000.0)
+        check("Deckel je Shop ohne Liste", core.deckel_je_shop(None), {})
+
+        # Dieselbe Klassifikation wie im Waechter: 905 ist mit Klippe Treffer.
+        alt_scan = core._safe_scan
+        def fake_klippe(hd, cancel=None):
+            return {"haendler": hd["name"], "land": hd.get("land"),
+                    "preis": 905.0, "klass": "unknown",
+                    "avail_state": "in_stock"}
+        core._safe_scan = fake_klippe
+        try:
+            rs = core.scan_alle([{"name": "PS Direct DE", "land": "DE"}], laender)
+            check("scan_alle Klippe macht Treffer", rs[0].get("klass"), "hit")
+            rs2 = core.scan_alle([{"name": "Amazon DE", "land": "DE"}], laender)
+            check("scan_alle ohne Stand bleibt teuer",
+                  rs2[0].get("klass"), "expensive")
+        finally:
+            core._safe_scan = alt_scan
+
+        ui = main.MainUI
+        check("App-Deckel mit Klippe",
+              round(ui._shop_deckel(_DeckelUI(), "PS Direct DE", "DE"), 2), 917.99)
+        check("App-Deckel ohne Stand",
+              ui._shop_deckel(_DeckelUI(), "Amazon DE", "DE"), 900.0)
+        check("Badge zeigt den Regalpreis-Deckel",
+              ui._badges(None, None,
+                         ui._shop_deckel(_DeckelUI(), "PS Direct DE", "DE"))[1][0],
+              "DECKEL 918 €")
+    finally:
+        core.set_data_dir(alt_dir)
+        core.reset_health()
+        shutil.rmtree(ordner, ignore_errors=True)
 
     class _S:
         def __init__(self, d): self.d = d
@@ -3786,6 +4145,7 @@ def watcher_p0_tests():
         z = cw.neuer_zustand(3000.0, 48)
         z["runden"] = 7
         z["letzte_runde"] = 2990.0
+        z["letzte_pruefung"] = 2998.0
         box = cw.outbox_sicherstellen(z)
         box["items"] = [
             {"id": "a", "status": "pending"},
@@ -3798,6 +4158,9 @@ def watcher_p0_tests():
         status = cw.status_daten(z, k_status, 3000.0, None, 3)
         check("p0 status wach", status.get("wach_ts"), 3000.0)
         check("p0 status runden", status.get("runden"), 7)
+        check("p0 status angelegt", status.get("angelegt"), 3000.0)
+        check("p0 status letzte pruefung",
+              status.get("letzte_pruefung"), 2998.0)
         check("p0 status outbox", status.get("outbox"),
               {"offen": 2, "failed": 1, "verfallen": 0, "gesamt": 4})
         check("p0 status budget", status.get("budget"),
@@ -4461,7 +4824,7 @@ def alarm_canary_report_tests():
 
 
 def abnahme_report_tests():
-    """Die feste 48-h-Abnahme: sechs klare Bestanden-Kriterien."""
+    """Die feste 48-h-Abnahme: sieben klare Bestanden-Kriterien."""
     import watcher_report as wr
     from datetime import datetime as _dt, timedelta as _td
 
@@ -4491,8 +4854,9 @@ def abnahme_report_tests():
     r = wr.bericht(zeilen(), 4.40)
     a = r["abnahme"]
     check("abnahme bestanden", a["bestanden"], True)
-    check("abnahme sechs kriterien", len(a["kriterien"]), 6)
+    check("abnahme sieben kriterien", len(a["kriterien"]), 7)
     check("abnahme shop quote ok", a["kriterien"][1]["ok"], True)
+    check("abnahme parser quote ok", a["kriterien"][2]["ok"], True)
     check("abnahme nichts offen", a["fehlgeschlagen"], [])
     check("abnahme abdeckung detail",
           a["kriterien"][0]["wert"].startswith("3 Tage, 3/3 vollstaendig"),
@@ -4530,10 +4894,10 @@ def abnahme_report_tests():
     can = wr.bericht(zeilen(canary_tage=2), 4.40)["abnahme"]
     check("abnahme canary fehlt",
           "canary" in can["fehlgeschlagen"], True)
-    check("abnahme canary wert", can["kriterien"][4]["wert"],
+    check("abnahme canary wert", can["kriterien"][5]["wert"],
           "2/3 Tage ok (2 Laeufe, 0 fehlgeschlagen)")
     check("abnahme canary detail fehlt",
-          "2026-11-29 fehlt" in can["kriterien"][4]["detail"], True)
+          "2026-11-29 fehlt" in can["kriterien"][5]["detail"], True)
 
     # Zwei Laeufe am ersten Tag ersetzen den fehlenden zweiten nicht.
     zweimal = [x for x in zeilen(canary_tage=1)
@@ -4548,10 +4912,10 @@ def abnahme_report_tests():
     zw = wr.bericht(zweimal, 4.40)["abnahme"]
     check("abnahme canary doppelt kein ersatz",
           "canary" in zw["fehlgeschlagen"], True)
-    check("abnahme canary doppelt wert", zw["kriterien"][4]["wert"],
+    check("abnahme canary doppelt wert", zw["kriterien"][5]["wert"],
           "1/3 Tage ok (2 Laeufe, 0 fehlgeschlagen)")
     check("abnahme canary doppelt detail",
-          "2026-11-28 fehlt" in zw["kriterien"][4]["detail"], True)
+          "2026-11-28 fehlt" in zw["kriterien"][5]["detail"], True)
 
     # Mehrere erfolgreiche Laeufe pro Tag sind erlaubt.
     # Die Laeufe bleiben im Beobachtungsfenster: Ein Canary nach dem letzten
@@ -4567,7 +4931,7 @@ def abnahme_report_tests():
             })
     mf = wr.bericht(mehrfach, 4.40)["abnahme"]
     check("abnahme canary mehrfach bestanden", mf["bestanden"], True)
-    check("abnahme canary mehrfach wert", mf["kriterien"][4]["wert"],
+    check("abnahme canary mehrfach wert", mf["kriterien"][5]["wert"],
           "3/3 Tage ok (6 Laeufe, 0 fehlgeschlagen)")
 
     # Ein Tag mit nur fehlgeschlagenen Laeufen bleibt ein fehlender Tag.
@@ -4583,7 +4947,7 @@ def abnahme_report_tests():
     check("abnahme canary ohne erfolg",
           "canary" in ka["fehlgeschlagen"], True)
     check("abnahme canary ohne erfolg detail",
-          "2026-11-29 kein Erfolg (1 Lauf)" in ka["kriterien"][4]["detail"],
+          "2026-11-29 kein Erfolg (1 Lauf)" in ka["kriterien"][5]["detail"],
           True)
 
     still = wr.bericht(zeilen(shops=("Shop A", "Shop B")))
@@ -4668,6 +5032,63 @@ def abnahme_report_tests():
           qc["chance_ueber"]["bestanden"], False)
     check("shop chance zaehlt ungueltig",
           qc["chance_knapp"]["ungueltig"], 62)
+
+    # Je Shop eine eigene Obergrenze fuer unknown und fehlenden Preis. Ein
+    # Check zaehlt nur einmal, auch wenn beides zutrifft; die Grenze gilt auf
+    # dem ungerundeten Wert (62/1250 = 4,96; 63/1250 = 5,04).
+    pq = wr._parser_qualitaet({
+        "knapp": [{"klass": "unknown", "preis": None}] * 62
+                 + [{"klass": "unavail", "preis": 899.99}] * 1188,
+        "ueber": [{"klass": "unknown", "preis": None}] * 63
+                 + [{"klass": "unavail", "preis": 899.99}] * 1187,
+        "gemischt": [{"klass": "unknown", "preis": 899.99}] * 31
+                    + [{"klass": "unavail", "preis": None}] * 31
+                    + [{"klass": "unavail", "preis": 899.99}] * 1188,
+        "gemischt_ueber": [{"klass": "unknown", "preis": 899.99}] * 32
+                          + [{"klass": "unavail", "preis": None}] * 33
+                          + [{"klass": "unavail", "preis": 899.99}] * 1185,
+        "nur_preis_ueber": [{"klass": "unavail", "preis": None}] * 63
+                           + [{"klass": "unavail", "preis": 899.99}] * 1187,
+        "nur_unknown_ueber": [{"klass": "unknown", "preis": 899.99}] * 63
+                             + [{"klass": "unavail", "preis": 899.99}] * 1187,
+    })
+    check("parser quote 4.96 bestanden", pq["knapp"]["bestanden"], True)
+    check("parser quote 4.96 anzeige", pq["knapp"]["quote"], 4.96)
+    check("parser quote 4.96 unknown", pq["knapp"]["unknown"], 62)
+    check("parser quote 4.96 ohne preis", pq["knapp"]["ohne_preis"], 62)
+    check("parser quote 4.96 verdacht einmal", pq["knapp"]["verdacht"], 62)
+    check("parser quote 5.04 nicht bestanden", pq["ueber"]["bestanden"], False)
+    check("parser quote 5.04 anzeige", pq["ueber"]["quote"], 5.04)
+    check("parser quote gemischt summiert", pq["gemischt"]["verdacht"], 62)
+    check("parser quote gemischt bestanden", pq["gemischt"]["bestanden"], True)
+    check("parser quote gemischt ueber",
+          pq["gemischt_ueber"]["bestanden"], False)
+    check("parser quote nur preis ueber",
+          pq["nur_preis_ueber"]["bestanden"], False)
+    check("parser quote nur unknown ueber",
+          pq["nur_unknown_ueber"]["bestanden"], False)
+
+    pa = wr._abnahme({"parser_qualitaet": {"knapp": pq["knapp"]}})
+    pk = next(k for k in pa["kriterien"]
+              if k["name"] == "parser_qualitaet")
+    check("abnahme parser 4.96 ok", pk["ok"], True)
+    check("abnahme parser soll", pk["soll"],
+          "< 5.0 % unknown/ohne Preis je Shop")
+    pa2 = wr._abnahme({"parser_qualitaet": {"ueber": pq["ueber"]}})
+    check("abnahme parser 5.04 fehlt",
+          "parser_qualitaet" in pa2["fehlgeschlagen"], True)
+
+    # Ein Parser, der nur unknown ohne Preis liefert, fuellt die Abdeckung
+    # (unknown ist eine gueltige Klasse), muss aber an der neuen Grenze
+    # scheitern -- und zwar nur dort.
+    parser_kaputt = zeilen()
+    for x in parser_kaputt:
+        if x.get("typ") == "check":
+            x["klass"] = "unknown"
+            x["preis"] = None
+    pka = wr.bericht(parser_kaputt, 4.40)["abnahme"]
+    check("abnahme stiller parser nur unknown preis",
+          pka["fehlgeschlagen"], ["parser_qualitaet"])
 
     # Abdeckung je Shop: Jeder Shop muss jede erwartete Stunde selbst
     # abdecken; zwei volle Shops bestehen, ein Check am Ende nicht.
@@ -5058,6 +5479,246 @@ def watcher_report_tests():
           "keine_daten")
 
 
+def shadow_guard_tests():
+    """Wache: Ausfall- und Neustartmeldung ohne echten Versand."""
+    if os.path.join(ROOT, "tools") not in sys.path:
+        sys.path.insert(0, os.path.join(ROOT, "tools"))
+    import shadow_guard as sg
+
+    ordner = tempfile.mkdtemp(prefix="ps5guard_")
+    status_pfad = os.path.join(ordner, sg.WATCHER_STATUS)
+    log_pfad = os.path.join(ordner, sg.GUARD_LOG)
+
+    def status(**daten):
+        sg.json_schreiben(status_pfad, daten)
+
+    try:
+        status(letzte_pruefung=1000.0, angelegt=900.0, wach_ts=1300.0)
+        check("guard check alter", sg.check_alter(ordner, 1301.0), 301.0)
+        status(letzte_pruefung=0.0, angelegt=1000.0)
+        check("guard check alter start", sg.check_alter(ordner, 1301.0), 301.0)
+        status(wach_ts=1000.0)
+        check("guard check alter alt", sg.check_alter(ordner, 1301.0), 301.0)
+        status()
+        check("guard check alter leer", sg.check_alter(ordner, 1301.0), None)
+
+        jetzt = time.time()
+        status(wach_ts=jetzt - 42.0)
+        check("guard status alter", round(sg.status_alter(ordner, jetzt)), 42)
+        status(pid=111)
+        check("guard status alter ohne wach_ts",
+              sg.status_alter(ordner, jetzt), None)
+        status(wach_ts=0)
+        check("guard status alter null", sg.status_alter(ordner, jetzt), None)
+        status(wach_ts="kaputt")
+        check("guard status alter unlesbar",
+              sg.status_alter(ordner, jetzt), None)
+        check("guard dauer minuten", sg.dauer_text(301.0), "5 min")
+        check("guard dauer stunden", sg.dauer_text(90000.0), "25.0 h")
+        check("guard dauer unendlich", sg.dauer_text(float("inf")), "?")
+
+        alt_url = os.environ.pop(sg.OPS_URL_ENV, None)
+        try:
+            gerufen = []
+            check(
+                "guard meldung ohne kanal",
+                sg.meldung(
+                    ordner, "Test", "kein Kanal",
+                    sender=lambda *a: gerufen.append(a),
+                ),
+                False,
+            )
+            check("guard meldung ohne kanal kein send", gerufen, [])
+            with open(log_pfad, encoding="utf-8") as f:
+                ohne = f.read()
+            check("guard meldung ohne kanal log", "kein Ops-Kanal" in ohne, True)
+
+            os.environ[sg.OPS_URL_ENV] = "https://example.invalid/hook"
+            gerufen = []
+
+            def senden(url, titel, text):
+                gerufen.append((url, titel, text))
+                return True, "HTTP 200"
+
+            check(
+                "guard meldung gesendet",
+                sg.meldung(ordner, "Titel", "Text", sender=senden),
+                True,
+            )
+            check("guard meldung ziel", gerufen[0][0],
+                  "https://example.invalid/hook")
+            check("guard meldung titel", gerufen[0][1], "Titel")
+            check("guard meldung text", gerufen[0][2], "Text")
+            with open(log_pfad, encoding="utf-8") as f:
+                protokoll = f.read()
+            check("guard meldung url nicht geloggt",
+                  "example.invalid" not in protokoll, True)
+        finally:
+            os.environ.pop(sg.OPS_URL_ENV, None)
+            if alt_url is not None:
+                os.environ[sg.OPS_URL_ENV] = alt_url
+
+        status(letzte_pruefung=1000.0, angelegt=900.0)
+        gemeldet = []
+        alt_meldung = sg.meldung
+
+        def fake_meldung(ordner, titel, text, sender=None):
+            gemeldet.append((titel, text))
+            return True
+
+        sg.meldung = fake_meldung
+        try:
+            check("guard luecke erkannt",
+                  sg.luecke_pruefen(ordner, False, 1301.0), True)
+            check("guard luecke einmal",
+                  sg.luecke_pruefen(ordner, True, 1301.0), True)
+            check("guard luecke anzahl", len(gemeldet), 1)
+            check("guard luecke titel", gemeldet[0][0],
+                  "Wache: kein Check seit 5 min")
+            check("guard luecke text", "Letzter Check" in gemeldet[0][1], True)
+            status(letzte_pruefung=1290.0)
+            check("guard luecke vorbei",
+                  sg.luecke_pruefen(ordner, True, 1301.0), False)
+        finally:
+            sg.meldung = alt_meldung
+
+        alt_lebt = sg.prozess_lebt
+        alt_start = sg.waechter_starten
+        alt_meldung = sg.meldung
+        sg.prozess_lebt = lambda pid: False
+        sg.waechter_starten = lambda ordner, python: 222
+        try:
+            status()
+            gemeldet = []
+            sg.meldung = fake_meldung
+            check("guard erster start",
+                  sg.einmal_pruefen(ordner, "python"),
+                  (True, "gestartet", 222))
+            check("guard erster start ruhig", gemeldet, [])
+
+            status(pid=111, wach_ts=1000.0)
+            gemeldet = []
+            check("guard neustart",
+                  sg.einmal_pruefen(ordner, "python"),
+                  (True, "gestartet", 222))
+            check("guard neustart gemeldet", len(gemeldet), 1)
+            check("guard neustart titel", gemeldet[0][0],
+                  "Wache: Waechter neu gestartet")
+            check("guard neustart pids", "111 -> 222" in gemeldet[0][1], True)
+            check("guard neustart grund", "beendet" in gemeldet[0][1], True)
+
+            gemeldet = []
+            check("guard neustart still",
+                  sg.einmal_pruefen(ordner, "python", melden=False),
+                  (True, "gestartet", 222))
+            check("guard neustart still keine meldung", gemeldet, [])
+
+            alt_beenden = sg.prozess_beenden
+            sg.prozess_lebt = lambda pid: True
+            beendet, gestartet = [], []
+            sg.prozess_beenden = lambda pid: beendet.append(pid)
+            sg.waechter_starten = (
+                lambda ordner, python: gestartet.append(python) or 222
+            )
+            try:
+                status(pid=111)
+                gemeldet = []
+                check("guard ohne wach_ts kein haengen",
+                      sg.einmal_pruefen(ordner, "python"),
+                      (False, "laeuft", 111))
+                check("guard ohne wach_ts kein kill", beendet, [])
+                check("guard ohne wach_ts kein start", gestartet, [])
+                check("guard ohne wach_ts keine meldung", gemeldet, [])
+
+                status(
+                    pid=111,
+                    wach_ts=time.time() - (sg.STATUS_VERALTET + 60),
+                )
+                gemeldet = []
+                check("guard echter haenger ersetzt",
+                      sg.einmal_pruefen(ordner, "python"),
+                      (True, "gestartet", 222))
+                check("guard echter haenger kill", beendet, [111])
+                check("guard echter haenger start", len(gestartet), 1)
+                check("guard echter haenger gemeldet", len(gemeldet), 1)
+                check("guard echter haenger grund",
+                      "haengt" in gemeldet[0][1], True)
+            finally:
+                sg.prozess_beenden = alt_beenden
+                sg.prozess_lebt = alt_lebt
+                sg.waechter_starten = alt_start
+        finally:
+            sg.prozess_lebt = alt_lebt
+            sg.waechter_starten = alt_start
+            sg.meldung = alt_meldung
+    finally:
+        shutil.rmtree(ordner, ignore_errors=True)
+
+
+TEXT_KONTRAST = 4.5   # WCAG 2.x AA fuer normalen Text
+UI_KONTRAST = 3.0     # WCAG 1.4.11 fuer Grenzen von Bedienelementen
+
+
+def kontrast_tests():
+    """Kontrast-Waechter: kleine Schrift 4,5:1, Kanten 3:1.
+
+    Die App blendet Status nur ueber Farbe ein; ein zu dunkles Gruen oder
+    Rot ist damit nicht nur haesslich, sondern unlesbar. Geprueft werden
+    die Paare, die die Oberflaeche wirklich zeichnet.
+    """
+    # Preis-Badges: 7,2-sp-Schrift, also normale Textstufe.
+    kontrast_pruefung("Badge Preis unter Deckel", main.PS1_BADGE_OK_TXT,
+                      main.PS1_BADGE_OK_BG, TEXT_KONTRAST)
+    kontrast_pruefung("Badge Preis ueber Deckel", main.PS1_BADGE_HIGH_TXT,
+                      main.PS1_BADGE_HIGH_BG, TEXT_KONTRAST)
+    kontrast_pruefung("Badge Deckel", main.PS1_CYAN,
+                      main.PS1_BADGE_DECKEL_BG, TEXT_KONTRAST)
+    kontrast_pruefung("Badge OFFEN SEIT", main.PS1_YELLOW,
+                      main.PS1_BADGE_OFFEN_BG, TEXT_KONTRAST)
+    kontrast_pruefung("Badge ohne Preis", main.PS1_GREY,
+                      main.PS1_BADGE_NEUTRAL_BG, TEXT_KONTRAST)
+
+    # Kartentexte, inklusive der abgedunkelten Nebenzeile.
+    kontrast_pruefung("Haendler auf Karte", main.PS1_TEXT,
+                      main.PS1_CARD, TEXT_KONTRAST)
+    kontrast_pruefung("Nebenzeile auf Karte", main.PS1_SILVER,
+                      main.PS1_CARD, TEXT_KONTRAST)
+    kontrast_pruefung("Meta auf Kartenoberseite", main.PS1_SILVER,
+                      main.PS1_CARD_HI, TEXT_KONTRAST)
+
+    # Kanten: Chip zeichnet PS1_EDGE auf PS1_PANEL, Karten auf dem Hintergrund.
+    kontrast_pruefung("Chip-Umriss auf Chip-Fuellung", main.PS1_EDGE,
+                      main.PS1_PANEL, UI_KONTRAST)
+    kontrast_pruefung("Chip-Umriss auf Hintergrund", main.PS1_EDGE,
+                      main.PS1_BG, UI_KONTRAST)
+    kontrast_pruefung("Kartenkante auf Fuellung", main.PS1_EDGE,
+                      main.PS1_CARD, UI_KONTRAST)
+    kontrast_pruefung("Kartenkante auf Oberseite", main.PS1_EDGE,
+                      main.PS1_CARD_HI, UI_KONTRAST)
+    kontrast_pruefung("Kartenkante auf Hintergrund", main.PS1_EDGE,
+                      main.PS1_BG, UI_KONTRAST)
+    kontrast_pruefung("Treffer-Kante auf Karte", main.CARD_STATUS["hit"],
+                      main.PS1_CARD, UI_KONTRAST)
+
+    # Die Tokens muessen auch in der Oberflaeche ankommen, nicht nur existieren.
+    badges = main.MainUI._badges(None, 799.0, 1500.0)
+    check("Badge-Preis nutzt Kontrastfarbe", badges[0][1],
+          main.PS1_BADGE_OK_TXT)
+    check("Badge-Preis nutzt Kontrastgrund", badges[0][2],
+          main.PS1_BADGE_OK_BG)
+    check("Badge-Deckel nutzt Kontrastgrund", badges[1][2],
+          main.PS1_BADGE_DECKEL_BG)
+    teuer = main.MainUI._badges(None, 1500.0, 1200.0)
+    check("Badge ueber Deckel rot", teuer[0][1], main.PS1_BADGE_HIGH_TXT)
+    ohne = main.MainUI._badges(None, None, 1200.0)
+    check("Badge ohne Preis neutral", ohne[0][2], main.PS1_BADGE_NEUTRAL_BG)
+    offen = main.MainUI._badges(None, 799.0, 1500.0, "5 TAGE")
+    check("Badge OFFEN SEIT nutzt Kontrastgrund", offen[2][2],
+          main.PS1_BADGE_OFFEN_BG)
+    check("Standard-Badge neutral", main.Badge("799")._bg,
+          main.PS1_BADGE_NEUTRAL_BG)
+
+
 if __name__ == "__main__":
     try:
         main_tests()
@@ -5076,6 +5737,7 @@ if __name__ == "__main__":
         capture_helper_tests()
         v13_tests()
         webhook_tests()
+        phone_outbox_tests()
         deckel_tests()
         kauf_tests()
         v14_tests()
@@ -5091,6 +5753,8 @@ if __name__ == "__main__":
         abnahme_report_tests()
         alarm_canary_tests()
         alarm_canary_report_tests()
+        shadow_guard_tests()
+        kontrast_tests()
     finally:
         # main.py legt beim Import einen fonts/-Ordner an; im Test nicht noetig.
         try:

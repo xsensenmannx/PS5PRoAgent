@@ -3,8 +3,11 @@
 Die Wache haelt den Cloud-Waechter am Leben, verhindert den Systemstandby
 waehrend der Messung und startet nach einer Benutzeranmeldung von selbst.
 Der Schattenmodus ist fest verdrahtet: Die Wache setzt immer
-``WATCH_SHADOW=1`` und leert alle Webhook-Variablen, damit aus diesem Prozess
-heraus keine Produktionsalarme entstehen koennen.
+``WATCH_SHADOW=1`` und leert alle Webhook-Variablen fuer den Waechter, damit
+aus diesem Prozess heraus keine Produktionsalarme entstehen koennen. Fuer
+eigene Systemmeldungen (Ausfall, Neustart) liest die Wache
+``WATCH_OPS_WEBHOOK_URL`` aus ihrer eigenen Umgebung; sie gibt die Variable
+nicht an den Waechter weiter.
 
 Aktionen:
 
@@ -20,6 +23,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import math
 import os
 import subprocess
 import sys
@@ -27,7 +31,7 @@ import time
 from datetime import datetime
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DEFAULT_DIR = os.path.join(ROOT, "_verify", "cloud_shadow_20261127_1215")
+DEFAULT_DIR = os.path.join(ROOT, "_verify", "cloud_shadow_20261128_1706")
 STARTUP_NAME = "PS5ProShadowWatcher.cmd"
 
 STATE_FILE = "cloud_watch_state.json"
@@ -38,6 +42,10 @@ GUARD_LOG = "guard.log"
 
 # Ein Status aelter als das gilt als haengend.
 STATUS_VERALTET = 300
+# Die Wache meldet Systemereignisse nur ueber den Ops-Kanal, nie ueber den
+# Produkt-Webhook.
+OPS_URL_ENV = "WATCH_OPS_WEBHOOK_URL"
+_CORE = None
 # Nach einem Absturz nicht sofort im Sekundentakt neu starten.
 NEUSTART_SPERRE = 60
 TAKT = 20
@@ -252,12 +260,133 @@ def waechter_pid(ordner):
         return 0
 
 
-def status_alter(ordner):
+def status_alter(ordner, jetzt=None):
+    """Alter des letzten Lebenszeichens in Sekunden; ``None``, wenn unbekannt.
+
+    ``wach_ts`` ist der einzige Beleg dafuer, dass der Waechter laeuft. Fehlt
+    der Stempel oder ist er unlesbar, gibt es kein Alter - und damit keinen
+    Haengebeweis. Frueher fiel der Wert auf 0 zurueck; die Wache meldete dann
+    das Alter seit 1970 und beendete einen gesunden Waechter.
+    """
     status = json_lesen(os.path.join(ordner, WATCHER_STATUS))
+    jetzt = time.time() if jetzt is None else float(jetzt)
     try:
-        return time.time() - float(status.get("wach_ts") or 0)
+        wach = float(status.get("wach_ts") or 0)
     except (TypeError, ValueError):
-        return float("inf")
+        return None
+    if not math.isfinite(wach) or wach <= 0:
+        return None
+    return jetzt - wach
+
+
+def check_alter(ordner, jetzt=None):
+    """Alter des letzten Checks; vor dem ersten Check zaehlt der Laufstart.
+
+    Ein alter Waechterstand ohne ``letzte_pruefung`` faellt auf das
+    Lebenszeichen ``wach_ts`` zurueck. So bleibt die Wache auch mit einer
+    aelteren Statusdatei benutzbar.
+    """
+    status = json_lesen(os.path.join(ordner, WATCHER_STATUS))
+    jetzt = time.time() if jetzt is None else float(jetzt)
+
+    def wert(name):
+        try:
+            return float(status.get(name) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    if "letzte_pruefung" in status:
+        ts = wert("letzte_pruefung")
+        if ts <= 0:
+            ts = wert("angelegt")
+    else:
+        ts = wert("wach_ts")
+    return jetzt - ts if ts > 0 else None
+
+
+def dauer_text(sekunden):
+    """Kurze Dauer fuer Meldungen: Minuten bis zur Stunde, sonst Stunden."""
+    try:
+        sekunden = max(0.0, float(sekunden))
+    except (TypeError, ValueError):
+        return "?"
+    if not math.isfinite(sekunden):
+        return "?"
+    if sekunden < 3600:
+        return "%.0f min" % (sekunden / 60.0)
+    return "%.1f h" % (sekunden / 3600.0)
+
+
+def ops_url():
+    return str(os.environ.get(OPS_URL_ENV) or "").strip()
+
+
+def _ops_sender(url, titel, text):
+    """Versand ueber denselben Webhook-Code wie der Waechter, ohne URL-Log."""
+    global _CORE
+    if _CORE is None:
+        if ROOT not in sys.path:
+            sys.path.insert(0, ROOT)
+        import scan_core
+        _CORE = scan_core
+    return _CORE.webhook_senden(
+        url, _CORE.webhook_preset(url), titel, text, timeout=5
+    )
+
+
+def meldung(ordner, titel, text, sender=None):
+    """Systemmeldung ueber den Ops-Kanal; ohne Kanal nur ins guard.log."""
+    url = ops_url()
+    if not url:
+        log(ordner, "MELDUNG %s: %s (kein Ops-Kanal)" % (titel, text))
+        return False
+    sender = sender or _ops_sender
+    try:
+        ok, info = sender(url, titel, text)
+    except Exception as e:
+        ok, info = False, type(e).__name__
+    status = str(info or "")
+    if not (status.startswith("HTTP ")
+            or status in ("nur HTTPS", "URL ungueltig", "kein Versuch")):
+        status = "Fehler"
+    log(
+        ordner,
+        "MELDUNG %s: %s (%s)"
+        % (titel, "gesendet" if ok else "fehlgeschlagen", status),
+    )
+    return bool(ok)
+
+
+def luecke_melden(ordner, alter, jetzt=None, sender=None):
+    jetzt = time.time() if jetzt is None else float(jetzt)
+    titel = "Wache: kein Check seit %s" % dauer_text(alter)
+    text = "Letzter Check %s (vor %s), Schwelle %s." % (
+        jetzt_iso(jetzt - alter),
+        dauer_text(alter),
+        dauer_text(STATUS_VERALTET),
+    )
+    return meldung(ordner, titel, text, sender=sender)
+
+
+def luecke_pruefen(ordner, gemeldet, jetzt=None, sender=None):
+    """Eine Ausfallmeldung pro Luecke; True, solange sie schon gemeldet ist."""
+    jetzt = time.time() if jetzt is None else float(jetzt)
+    alter = check_alter(ordner, jetzt)
+    if alter is None or alter <= STATUS_VERALTET:
+        return False
+    if gemeldet:
+        return True
+    luecke_melden(ordner, alter, jetzt=jetzt, sender=sender)
+    return True
+
+
+def neustart_melden(ordner, alt_pid, neu_pid, grund, alter, sender=None):
+    text = "PID %s -> %s, Grund: %s, letzter Status vor %s" % (
+        alt_pid, neu_pid, grund, dauer_text(alter)
+    )
+    return meldung(
+        ordner, "Wache: Waechter neu gestartet", text, sender=sender
+    )
 
 
 def schatten_bis(ordner):
@@ -267,24 +396,34 @@ def schatten_bis(ordner):
         return 0.0
 
 
-def einmal_pruefen(ordner, python, neu_starten=True):
+def einmal_pruefen(ordner, python, neu_starten=True, melden=True):
     """Zustand pruefen und den Waechter bei Bedarf starten.
 
+    ``melden`` steuert die Ops-Meldung bei einem Neustart; ``--once``
+    schaltet sie ab, damit ein manueller Test keinen Alarm ausloest.
     Rueckgabe: (gestartet: bool, grund: str, pid: int)
     """
     pid = waechter_pid(ordner)
     lebt = prozess_lebt(pid)
     alter = status_alter(ordner)
-    if lebt and alter <= STATUS_VERALTET:
+    ursache = ""
+    if lebt and (alter is None or alter <= STATUS_VERALTET):
+        # Ohne Lebenszeichen kein Haengeurteil: eine fehlende Statusdatei
+        # beweist nicht, dass ein laufender Waechter haengt.
         return False, "laeuft", pid
     if lebt and alter > STATUS_VERALTET:
         # Prozess haengt: kein Status seit mehr als STATUS_VERALTET.
         if not neu_starten:
             return False, "haengt", pid
-        log(ordner, "Waechter PID %s haengt seit %.0f s, wird ersetzt" % (pid, alter))
+        ursache = "haengt"
+        log(
+            ordner,
+            "Waechter PID %s haengt seit %.0f s, wird ersetzt" % (pid, alter),
+        )
         prozess_beenden(pid)
         time.sleep(1.0)
     elif pid and not lebt:
+        ursache = "beendet"
         log(ordner, "Waechter PID %s ist beendet, wird neu gestartet" % pid)
 
     if not neu_starten:
@@ -292,6 +431,8 @@ def einmal_pruefen(ordner, python, neu_starten=True):
 
     neuer_pid = waechter_starten(ordner, python)
     log(ordner, "Waechter gestartet, PID %s" % neuer_pid)
+    if melden and ursache:
+        neustart_melden(ordner, pid, neuer_pid, ursache, alter)
     return True, "gestartet", neuer_pid
 
 
@@ -303,6 +444,7 @@ def wachen_status(ordner, pid, neustarts, schutz, laeuft):
         "laeuft": laeuft,
         "neustarts": neustarts,
         "schlafschutz": bool(schutz),
+        "ops": bool(ops_url()),
         "schatten_bis": schatten_bis(ordner),
         "waechter_pid": waechter_pid(ordner),
     }
@@ -317,9 +459,15 @@ def supervise(ordner, python):
     with open(os.path.join(ordner, GUARD_PID), "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
     log(ordner, "Wache gestartet, PID %s" % os.getpid())
+    log(
+        ordner,
+        "Ops-Meldungen: %s"
+        % ("aktiv" if ops_url() else "aus (kein Ops-Kanal)"),
+    )
 
     neustarts = 0
     letzter_start = 0.0
+    luecke_gemeldet = False
     grenze = schatten_bis(ordner)
     schutz = schlafschutz(True)
     log(ordner, "Schlafschutz %s" % ("aktiv" if schutz else "nicht verfuegbar"))
@@ -347,6 +495,7 @@ def supervise(ordner, python):
                     letzter_start = jetzt
                 elif grund == "haengt":
                     letzter_start = jetzt
+            luecke_gemeldet = luecke_pruefen(ordner, luecke_gemeldet, jetzt)
             schutz = schlafschutz(True) or schutz
             json_schreiben(
                 status_pfad, wachen_status(ordner, os.getpid(), neustarts, schutz, True)
@@ -417,7 +566,9 @@ def bericht(ordner, python):
         "Waechter:     %s%s"
         % (
             "laeuft (PID %s)" % pid if lebt else "laeuft NICHT",
-            ", letzter Status vor %.0f s" % alter if alter != float("inf") else "",
+            ", letzter Status vor %.0f s" % alter
+            if alter is not None
+            else ", letzter Status unbekannt",
         )
     )
     print(
@@ -457,6 +608,7 @@ def bericht(ordner, python):
             "aktiv" if wache.get("schlafschutz") else "aus",
         )
     )
+    print("Ops-Meldungen: %s" % ("aktiv" if wache.get("ops") else "aus"))
     if prozess_lebt(wache_pid_wert):
         print(
             "Abkopplung:   %s"
@@ -556,7 +708,7 @@ def main(argv=None):
     if a.detach:
         return abkoppeln(ordner, a.python)
     if a.once:
-        gestartet, grund, pid = einmal_pruefen(ordner, a.python)
+        gestartet, grund, pid = einmal_pruefen(ordner, a.python, melden=False)
         print("%s (PID %s)" % (grund, pid))
         return 0
     return supervise(ordner, a.python)

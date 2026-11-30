@@ -281,6 +281,15 @@ def _warten(bis, max_schritt=60):
             pass
 
 
+def _alarm_text(r):
+    """Titel und Text eines Alarms - gleich fuer Meldung und Webhook."""
+    name = str(r.get("haendler") or "?")
+    if r.get("_restock"):
+        return ("PS5 Pro 2 TB: wieder verfuegbar", name + " - wieder verfuegbar")
+    return ("PS5 Pro 2 TB: " + core.format_preis(r.get("preis")),
+            name + " - jetzt verfuegbar")
+
+
 def _runde(haendler, settings):
     """Eine Scanrunde: pruefen, verifizieren, Verlauf und Meldungen.
 
@@ -323,20 +332,28 @@ def _runde(haendler, settings):
     hist.update(ergebnisse)
     if settings.get("notify", True):
         # Bei einem Ausverkauf koennen viele Shops gleichzeitig melden -
-        # fuenf Meldungen reichen, der Rest steht in der App.
+        # fuenf Meldungen reichen, der Rest steht in der App. Die Fuenfer-
+        # Grenze gilt nur fuer den Meldungsstapel des Handys: der Webhook ist
+        # der Alarmkanal und bekommt jeden Treffer.
         for r in neu[:5]:
-            titel = ("PS5 Pro 2 TB: wieder verfuegbar"
-                     if r.get("_restock") else
-                     "PS5 Pro 2 TB: " + core.format_preis(r["preis"]))
-            text = (r["haendler"] + " - wieder verfuegbar"
-                    if r.get("_restock") else
-                    r["haendler"] + " - jetzt verfuegbar")
+            titel, text = _alarm_text(r)
             _benachrichtige(titel, text, r.get("url"))
-            try:
-                core.sende_webhook_alarm(r, settings, titel, text)
-            except Exception as e:
-                print("[BG] webhook:", e)
         _benachrichtige_summary(neu[:5])
+        if str(settings.get("webhook_url") or "").strip():
+            # Ohne Kanal in der Outbox zu sammeln waere nur Rauschen.
+            for r in neu:
+                titel, text = _alarm_text(r)
+                try:
+                    core.outbox_einreihen(
+                        r, titel, text,
+                        "restock" if r.get("_restock") else "new")
+                except Exception as e:
+                    print("[BG] outbox:", e)
+            # Sofort versuchen; was scheitert, bleibt mit Backoff in der Outbox.
+            try:
+                core.outbox_drain(settings, max_items=10)
+            except Exception as e:
+                print("[BG] outbox drain:", e)
     print("[BG] %s geprueft, %s Treffer, %s neu"
           % (len(ergebnisse), len(core.treffer_aus(ergebnisse)), len(neu)))
     return ergebnisse, neu, None

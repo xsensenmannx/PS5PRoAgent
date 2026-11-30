@@ -1245,6 +1245,24 @@ def shop_deckel_fuer(land, deckel, eintrag):
     """
     return shop_deckel_aus_health(preis_deckel(land, deckel), eintrag)
 
+
+def deckel_je_shop(haendler, max_preis=None, health_daten=None):
+    """Deckel je Shop: Landesdeckel aus ``max_preis`` plus Preis-Klippe.
+
+    App und Dienst klassifizieren damit dieselbe Grenze wie der Waechter.
+    Ohne Health-Stand bleibt der Landesdeckel; ein fehlender Eintrag darf
+    nie zu einem Treffer fuehren.
+    """
+    halle=health_daten if isinstance(health_daten,dict) else {}
+    deckel={}
+    for h in haendler or []:
+        if not isinstance(h,dict): continue
+        name=h.get("name")
+        if not name: continue
+        deckel[name]=shop_deckel_fuer(h.get("land"),max_preis,halle.get(name) or {})
+    return deckel
+
+
 def _read_capped(resp):
     """Liest hoechstens MAX_HTML_BYTES und meldet, ob die Antwort zu gross war."""
     stuecke=[]; gesamt=0
@@ -1880,9 +1898,14 @@ def scan_alle(haendler, max_preis=None, fortschritt=None, cancel=None):
     """Alle Haendler parallel scannen - dieselbe Logik wie im Vordergrund.
 
     ``max_preis`` ist eine Zahl, ein Dict je Land (siehe ``preis_deckel``) oder
-    None fuer den Standard.
+    None fuer den Standard. Klassifiziert wird mit der Klippe je Shop
+    (``deckel_je_shop``), also derselben Grenze wie im Waechter.
     """
     ergebnisse = []
+    # Die Klippe kommt aus dem Health-Stand der letzten Runde - der Waechter
+    # liest seinen Zustand vor der Runde genauso.
+    try: deckel_shop = deckel_je_shop(haendler, max_preis, health().all())
+    except Exception: deckel_shop = {}
     ex = ThreadPoolExecutor(max_workers=WORKER)
     try:
         futs = {ex.submit(_safe_scan, h, cancel): h for h in haendler}
@@ -1893,8 +1916,10 @@ def scan_alle(haendler, max_preis=None, fortschritt=None, cancel=None):
             r = f.result()
             if r is None: continue
             if r.get("klass") not in ("error", "challenge", "unavail", "parser", "chance"):
-                r["klass"] = classify(True, r.get("preis"),
-                                      preis_deckel(r.get("land"), max_preis))
+                r["klass"] = classify(
+                    True, r.get("preis"),
+                    deckel_shop.get(r.get("haendler"),
+                                    preis_deckel(r.get("land"), max_preis)))
             ergebnisse.append(r)
             if fortschritt is not None:
                 try: fortschritt(len(ergebnisse), len(haendler))
@@ -2153,6 +2178,250 @@ def webhook_status_lesen():
     return dict(daten) if isinstance(daten,dict) else None
 
 
+# ── Zustell-Outbox ─────────────────────────────────────────────────
+# Ein Treffer, dessen Webhook scheitert, wird hier persistent vorgemerkt und
+# mit Backoff erneut versucht. Ohne sie ist der Alarm nach einem Timeout
+# verloren, sobald der Shop beim naechsten Scan wieder "unavail" ist.
+OUTBOX_FILE = "ps5pro_outbox.json"
+OUTBOX_MAX_ACTIVE = 20      # offene Eintraege; mehr wird nicht aufgenommen
+OUTBOX_MAX_ITEMS = 50       # harte Obergrenze der Datei
+OUTBOX_MAX_ATTEMPTS = 6
+OUTBOX_BACKOFF_S = (30, 120, 600, 1800, 7200)
+OUTBOX_MAX_AGE_HIT = 600    # ein Treffer aelter als 10 Minuten ist kein Alarm
+OUTBOX_SENDING_STALE_S = 300
+OUTBOX_SENT_KEEP_S = 2 * 86400
+OUTBOX_FAILED_KEEP_S = 7 * 86400
+OUTBOX_DRAIN_MAX = 3
+
+_OUTBOX_LOCK = threading.Lock()
+
+
+def _outbox_datei():
+    return os.path.join(_data_dir(),OUTBOX_FILE)
+
+
+def _outbox_id(jetzt):
+    return "ob_%d_%03x" % (int(float(jetzt or 0) * 1000), random.getrandbits(12))
+
+
+def _outbox_float(wert, ersatz=0.0):
+    try: return float(wert)
+    except (TypeError,ValueError): return float(ersatz)
+
+
+def _outbox_int(wert, ersatz=0):
+    try: return int(wert)
+    except (TypeError,ValueError): return int(ersatz)
+
+
+def webhook_wiederholbar(info):
+    """True, wenn ein zweiter Versuch sinnvoll ist.
+
+    408/425/429 sind 4xx, aber voruebergehend; alles andere 4xx und ein
+    Konfigurationsfehler bleiben endgueltig.
+    """
+    text=str(info or "")
+    if text.startswith("HTTP "):
+        try: code=int(text.split()[1])
+        except (IndexError,ValueError): return True
+        return not (400<=code<500 and code not in (408,425,429))
+    return text not in ("nur HTTPS","URL ungueltig","kein Kanal")
+
+
+def outbox_normalisieren(box):
+    """Outbox laden und defekte Eintraege tolerieren (Muster des Waechters)."""
+    if not isinstance(box,dict): box={}
+    roh=box.get("items")
+    items=[]
+    for eintrag in roh if isinstance(roh,list) else []:
+        if not isinstance(eintrag,dict): continue
+        item=dict(eintrag)
+        item["id"]=str(item.get("id") or _outbox_id(item.get("created") or 0))
+        item["status"]=str(item.get("status") or "pending")
+        if item["status"] not in ("pending","sending","sent","failed","expired"):
+            item["status"]="pending"
+        item["created"]=_outbox_float(item.get("created"),0.0)
+        item["next_ts"]=_outbox_float(item.get("next_ts"),item["created"])
+        item["attempts"]=max(0,_outbox_int(item.get("attempts"),0))
+        item["shop"]=str(item.get("shop") or "?")
+        item["event"]=str(item.get("event") or "new")
+        item["restock"]=bool(item.get("restock")) or item["event"]=="restock"
+        item.setdefault("last_error",None)
+        item.setdefault("last_attempt_ts",None)
+        item.setdefault("sent_ts",None)
+        item.setdefault("failed_ts",None)
+        item.setdefault("failed_grund",None)
+        items.append(item)
+    box["items"]=items
+    box["gesamt"]=max(_outbox_int(box.get("gesamt"),0),len(items))
+    return box
+
+
+def outbox_prune(box, jetzt):
+    """Alte Zustellungen begrenzen; offene Eintraege nie still verwerfen."""
+    if not isinstance(box,dict): return
+    behalten=[]
+    for item in box.get("items") or []:
+        status=item.get("status")
+        frist=(OUTBOX_SENT_KEEP_S if status=="sent" else
+               OUTBOX_FAILED_KEEP_S if status in ("failed","expired") else None)
+        if frist is None:
+            behalten.append(item); continue
+        stempel=_outbox_float(item.get("sent_ts") or item.get("failed_ts")
+                              or item.get("created"),0.0)
+        if jetzt-stempel<=frist: behalten.append(item)
+    box["items"]=behalten
+
+
+def _outbox_aendern(fn):
+    """Outbox lesen, aendern und atomar schreiben - unter beiden Sperren.
+
+    Prozess-Sperre wie Datei-Sperre, damit App und Dienst (zwei Prozesse) die
+    gemeinsame Datei nicht ueberschreiben. ``fn`` bekommt die normalisierte
+    Outbox und gibt ihren eigenen Rueckgabewert zurueck.
+    """
+    pfad=_outbox_datei()
+    with _OUTBOX_LOCK:
+        try:
+            with _Sperrdatei(pfad+".lock"):
+                box=outbox_normalisieren(_json_lesen(pfad))
+                ergebnis=fn(box)
+                _json_schreiben(pfad,box)
+                return ergebnis
+        except (OSError,ValueError):
+            return None
+
+
+def outbox_einreihen(r, titel, text, event=None, jetzt=None):
+    """Treffer-Alarm persistent vormerken. None = nicht aufgenommen.
+
+    Der Anspruch aus ``webhook_dedupe()`` verhindert, dass App und Dienst
+    denselben Treffer doppelt einreihen. Ab hier gehoert die Zustellung der
+    Outbox: sie versucht es sofort und wiederholt mit Backoff, ohne dass der
+    Treffer noch einmal gesehen werden muss.
+    """
+    if not isinstance(r,dict): return None
+    jetzt=time.time() if jetzt is None else float(jetzt)
+    ereignis=str(event or ("restock" if r.get("_restock") else "new"))
+    restock=bool(r.get("_restock")) or ereignis=="restock"
+    haendler=r.get("haendler"); preis=r.get("preis")
+    if not webhook_dedupe(haendler,preis,restock): return None
+    def einfuegen(box):
+        outbox_prune(box,jetzt)
+        aktiv=sum(1 for i in box["items"] if i.get("status") in ("pending","sending"))
+        if aktiv>=OUTBOX_MAX_ACTIVE or len(box["items"])>=OUTBOX_MAX_ITEMS: return None
+        item={"id":_outbox_id(jetzt),"created":jetzt,"next_ts":jetzt,
+              "attempts":0,"status":"pending","shop":str(haendler or "?"),
+              "event":ereignis,"price":preis,"title":str(titel or "")[:240],
+              "text":str(text or "")[:1000],"url":r.get("url"),
+              "restock":restock,"last_error":None,"last_attempt_ts":None,
+              "sent_ts":None,"failed_ts":None,"failed_grund":None}
+        box["items"].append(item)
+        box["gesamt"]=_outbox_int(box.get("gesamt"),0)+1
+        return item
+    return _outbox_aendern(einfuegen)
+
+
+def _outbox_beanspruchen(jetzt, max_items):
+    """Faellige Eintraege als ``sending`` persistieren und zurueckgeben."""
+    def auswaehlen(box):
+        outbox_prune(box,jetzt)
+        for item in box["items"]:
+            if item.get("status")!="sending": continue
+            letzter=_outbox_float(item.get("last_attempt_ts"),0.0)
+            if jetzt-letzter>OUTBOX_SENDING_STALE_S:
+                item["status"]="pending"; item["next_ts"]=jetzt
+        for item in box["items"]:
+            if item.get("status")!="pending": continue
+            if item.get("event") in ("new","restock") and \
+                    jetzt-_outbox_float(item.get("created"),0.0)>OUTBOX_MAX_AGE_HIT:
+                item["status"]="expired"; item["failed_ts"]=jetzt
+                item["failed_grund"]="zu_alt"
+        faellig=[i for i in box["items"] if i.get("status")=="pending"
+                 and _outbox_float(i.get("next_ts"),0.0)<=jetzt]
+        faellig.sort(key=lambda i:(_outbox_float(i.get("next_ts"),0.0),
+                                   _outbox_float(i.get("created"),0.0)))
+        gewaehlt=faellig[:max(0,int(max_items))]
+        for item in gewaehlt:
+            item["status"]="sending"
+            item["attempts"]=_outbox_int(item.get("attempts"),0)+1
+            item["last_attempt_ts"]=jetzt
+            item["next_ts"]=jetzt
+        return [dict(i) for i in gewaehlt]
+    return _outbox_aendern(auswaehlen) or []
+
+
+def _outbox_ergebnis(item, ok, info, jetzt):
+    """Ergebnis eines Versuchs verbuchen; True = zugestellt."""
+    def verbuchen(box):
+        ziel=next((i for i in box["items"] if i.get("id")==item.get("id")),None)
+        if ziel is None: return False
+        if ok:
+            ziel["status"]="sent"; ziel["sent_ts"]=jetzt
+            ziel["last_error"]=None; ziel["failed_grund"]=None
+            return True
+        ziel["last_error"]=str(info or "")[:120]
+        versuch=_outbox_int(ziel.get("attempts"),0)
+        dauerhaft=not webhook_wiederholbar(info)
+        if dauerhaft or versuch>=OUTBOX_MAX_ATTEMPTS:
+            ziel["status"]="failed"; ziel["failed_ts"]=jetzt
+            ziel["failed_grund"]=("config" if str(info or "") in
+                                  ("nur HTTPS","URL ungueltig","kein Kanal")
+                                  else "http_4xx" if webhook_4xx(info)
+                                  else "max_attempts")
+            return False
+        ziel["status"]="pending"
+        index=min(max(0,versuch-1),len(OUTBOX_BACKOFF_S)-1)
+        ziel["next_ts"]=jetzt+OUTBOX_BACKOFF_S[index]
+        return False
+    return bool(_outbox_aendern(verbuchen))
+
+
+def outbox_drain(settings, jetzt=None, max_items=OUTBOX_DRAIN_MAX, sender=None):
+    """Faellige Outbox-Eintraege zustellen; gibt {"versucht","gesendet"} zurueck.
+
+    Jeder Versuch wird vorher als ``sending`` persistiert: Ein Absturz mitten
+    im Versand wird nach ``OUTBOX_SENDING_STALE_S`` wiederholt. ``sender`` ist
+    nur fuer Tests; im Betrieb laeuft der Versand ueber ``webhook_senden``.
+    """
+    jetzt=time.time() if jetzt is None else float(jetzt)
+    gesendet=0
+    faellig=_outbox_beanspruchen(jetzt,max_items)
+    for item in faellig:
+        r={"haendler":item.get("shop"),"preis":item.get("price"),
+           "url":item.get("url"),"_restock":bool(item.get("restock"))}
+        try:
+            if sender is None:
+                erg=sende_webhook_alarm(r,settings,str(item.get("title") or ""),
+                                        str(item.get("text") or ""),dedupe=False)
+            else:
+                erg=sender(r,settings,str(item.get("title") or ""),
+                           str(item.get("text") or ""))
+        except Exception as e:
+            erg=(False,type(e).__name__)
+        if erg is None: ok,info=False,"kein Kanal"
+        else: ok,info=bool(erg[0]),str(erg[1] or "")
+        if _outbox_ergebnis(item,ok,info,jetzt): gesendet+=1
+    return {"versucht":len(faellig),"gesendet":gesendet}
+
+
+def outbox_stand():
+    """Offene, fehlgeschlagene und verfallene Eintraege fuer die Anzeige."""
+    box=outbox_normalisieren(_json_lesen(_outbox_datei()))
+    items=box.get("items") or []
+    return {"offen":sum(1 for i in items if i.get("status") in ("pending","sending")),
+            "failed":sum(1 for i in items if i.get("status")=="failed"),
+            "verfallen":sum(1 for i in items if i.get("status")=="expired"),
+            "gesamt":_outbox_int(box.get("gesamt"),0)}
+
+
+def reset_outbox():
+    """Nur fuer Tests."""
+    with _OUTBOX_LOCK:
+        try: os.remove(_outbox_datei())
+        except OSError: pass
+
+
 def sende_webhook_alarm(r, settings, titel, text, tester=False, dedupe=True):
     """Webhook fuer einen Treffer. None = kein Kanal oder schon gemeldet.
 
@@ -2274,6 +2543,36 @@ def bg_wachhund(status, jetzt=None, intervall=None):
         return {"zustand": "pausiert", "alter": alter, "grund": grund}
     return {"zustand": "tot" if alter > grenze else "ok",
             "alter": alter, "grund": grund}
+
+
+def bg_scan_luecke(status, jetzt=None, intervall=None, takte=3):
+    """Alter des letzten Hintergrund-Scans, wenn er zu lange zurueckliegt.
+
+    Massgeblich ist der letzte *Scan* (``ts`` der vollen Runde, ``hot_ts`` der
+    Heissrunde), nicht der Herzschlag ``wach_ts``: Ein Dienst, der laeuft, aber
+    nicht scannt, ist genau der stille Ausfall. ``None`` heisst "kein
+    Hinweis", sonst ``{"alter": Sekunden, "grund": Pausegrund}``.
+
+    ``intervall`` ist der Takt des Dienstes; ohne Angabe gilt der Wert aus der
+    Statusdatei, nie weniger als ``bg_intervall`` (15 Minuten), damit ein
+    kurzer App-Takt keinen Fehlalarm erzeugt.
+    """
+    if not isinstance(status, dict):
+        return None
+    jetzt = time.time() if jetzt is None else float(jetzt)
+    letzte = 0.0
+    for key in ("ts", "hot_ts"):
+        try: letzte = max(letzte, float(status.get(key) or 0))
+        except (TypeError, ValueError): pass
+    if letzte <= 0:
+        return None
+    try: takt = int(intervall or status.get("intervall") or 0)
+    except (TypeError, ValueError): takt = 0
+    grenze = bg_intervall(takt or 900) * max(1, int(takte))
+    alter = int(max(0.0, jetzt - letzte))
+    if alter <= grenze:
+        return None
+    return {"alter": alter, "grund": str(status.get("pausiert") or "")}
 
 
 def _als_datetime(jetzt=None):
@@ -2640,6 +2939,14 @@ EVENTS_MAX_BYTES=512*1024
 EVENTS_MAX_SEGMENTS=5
 EVENTS_LOCK_TIMEOUT=10.0
 EVENTS_LOCK_STALE=30.0
+# Windows kann den Create/Delete-Race der Lock-Datei als PermissionError
+# (errno 13, ohne winerror) melden. Kurz wiederholen, aber echte
+# Rechteprobleme nicht 10 s blockieren. Die Frist beginnt beim ersten
+# EACCES und wird nicht verlaengert.
+EVENTS_LOCK_EACCES_GRACE=1.0
+# Eine Stelle fuer die Plattform: der EACCES-Zweig ist Windows-spezifisch,
+# laesst sich im Test aber auf jeder Plattform durchspielen.
+_IS_WINDOWS=(os.name=="nt")
 # Ein offenes Fenster gilt nur als aktuell, wenn der letzte verfuegbar-Wechsel
 # hoechstens einen Scan-Takt plus Kulanz zurueckliegt. ERFOLG_OFFEN_MAX bleibt
 # die Obergrenze fuer den 60-Minuten-Takt. Ein frischer, erfolgreicher Scan
@@ -3272,6 +3579,7 @@ class Events:
         return self
     def _lock_erwerben(self):
         ende=time.time()+EVENTS_LOCK_TIMEOUT
+        eacces_ende=0.0
         while True:
             try:
                 fd=os.open(self._lock_path,
@@ -3290,11 +3598,22 @@ class Events:
                 if time.time()>=ende: return False
                 time.sleep(0.01)
             except OSError as e:
-                # Windows meldet beim gleichzeitigen Anlegen/Loeschen der
-                # Lock-Datei sporadisch eine Sharing Violation (32/33). Nur
-                # dieser Race wird wiederholt; ein echter Rechte- oder
-                # Pfadfehler scheitert sofort statt 10 s zu blockieren.
-                if getattr(e,"winerror",None) not in (32,33): return False
+                # Windows meldet den Create/Delete-Race der Lock-Datei
+                # sporadisch als PermissionError (errno 13) ohne winerror;
+                # eine Sharing Violation (32/33) heisst dagegen, dass der
+                # Besitzer die Datei noch offen haelt. Beides wird
+                # wiederholt, der unklare EACCES-Fall aber nur fuer die
+                # kurze Schonfrist: ein echter Rechte- oder Pfadfehler soll
+                # nicht den vollen Lock-Timeout blockieren.
+                winerror=getattr(e,"winerror",None)
+                if (_IS_WINDOWS and getattr(e,"errno",None)==13
+                        and winerror not in (32,33)):
+                    if not eacces_ende:
+                        eacces_ende=time.time()+EVENTS_LOCK_EACCES_GRACE
+                    if time.time()>=min(ende,eacces_ende): return False
+                    time.sleep(0.01)
+                    continue
+                if winerror not in (32,33): return False
                 if time.time()>=ende: return False
                 time.sleep(0.01)
     def _mit_lock(self,aktion):
@@ -3674,6 +3993,13 @@ class Health:
             e=dict(self.data.get(name) or {})
             e["last_ts"]=ts; e["last_status"]=status
             e["last_error"]=r.get("fehler")
+            # Regalpreis: der Preis, den der Shop selbst nennt, waehrend er nicht
+            # kaufbar ist. Er hebt den Deckel (shop_deckel_aus_health) und
+            # bleibt stehen, wenn Bestand kommt; ein Angebotspreis hebt ihn
+            # nie, sonst wuerden Scalper-Angebote zu Treffern.
+            if status == "unavail" and r.get("preis") is not None:
+                try: e["regal_preis"]=float(r.get("preis"))
+                except (TypeError,ValueError): pass
             e["checks"]=int(e.get("checks") or 0)+1
             if fehler:
                 e["fail_streak"]=int(e.get("fail_streak") or 0)+1

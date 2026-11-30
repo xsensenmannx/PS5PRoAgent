@@ -40,12 +40,13 @@ from scan_core import (
     _safe_scan, _res, WORKER, History, Settings, data_dir, Health, health, reset_health,
     alarm_erlaubt, alarm_ereignis, ist_gebraucht, install_crash_hook, read_crash_log,
     lade_shop_config, aktualisiere_shop_config, flush_http_cache,
-    webhook_senden, webhook_preset, redact_url, sende_webhook_alarm,
+    webhook_senden, webhook_preset, redact_url,
     webhook_status_lesen, webhook_status_merken,
+    outbox_einreihen, outbox_drain,
     verify_treffer, CHANCE_STATES, faellige_haendler, meldebereit,
     live_takt, live_runden_max, im_drop_fenster, LIVE_TAKT, LIVE_TAKT_MOBIL,
     lerne_drop_fenster_aus_lokal, setze_drop_fenster,
-    bg_wachhund,
+    bg_wachhund, bg_scan_luecke,
     kurz_zeit, kurz_tag, event_zeile,
     tages_key, tages_label, offen_seit_text,
     preis_badge_text, deckel_badge_text, preis_unter_deckel,
@@ -103,7 +104,9 @@ PS1_CARD     = get_color_from_hex("#1c1d21")
 PS1_CARD_HI  = get_color_from_hex("#25262b")
 PS1_PANEL    = get_color_from_hex("#2b2c31")
 PS1_PANEL_HI = get_color_from_hex("#3b3c43")
-PS1_EDGE     = get_color_from_hex("#4b4c55")
+# Kanten sind Bedienelement-Grenzen (WCAG 1.4.11, 3:1). Auf der Chip-
+# Fuellung PS1_PANEL reichte das alte #4b4c55 nur fuer 1,63:1.
+PS1_EDGE     = get_color_from_hex("#767783")
 PS1_GREY     = get_color_from_hex("#8c8c8c")
 PS1_SILVER   = get_color_from_hex("#cdcdcd")
 PS1_TEXT     = get_color_from_hex("#f1f2f4")
@@ -116,6 +119,17 @@ PS1_PINK     = get_color_from_hex("#e83a8a")
 PS1_YELLOW   = get_color_from_hex("#ffcc00")
 PS1_CYAN     = get_color_from_hex("#79d7ff")
 PS1_ICE      = get_color_from_hex("#d8e7f2")
+
+# ── Badge-Farbpaare (WCAG AA, Text >= 4,5:1) ────────────────────────
+# Vorher: #00a04a auf #082e14 = 4,34:1 und #d80000 auf #400a0a = 3,10:1.
+# Die Paare werden in tools/selftest.py nachgerechnet.
+PS1_BADGE_OK_BG      = get_color_from_hex("#082e14")
+PS1_BADGE_OK_TXT     = get_color_from_hex("#2ecc71")
+PS1_BADGE_HIGH_BG    = get_color_from_hex("#400a0a")
+PS1_BADGE_HIGH_TXT   = get_color_from_hex("#ff6b6b")
+PS1_BADGE_DECKEL_BG  = get_color_from_hex("#0a2433")
+PS1_BADGE_OFFEN_BG   = get_color_from_hex("#332608")
+PS1_BADGE_NEUTRAL_BG = get_color_from_hex("#1a1c21")
 
 PS_TRIANGLE = (0.11,0.66,0.30,1)
 PS_CIRCLE   = (0.90,0.10,0.10,1)
@@ -846,7 +860,7 @@ class Badge(Label):
         kw.setdefault("markup",False)
         kw.setdefault("padding",(dp(4),0))
         super().__init__(text=str(text),**kw)
-        self._bg=bg or (0.10,0.11,0.13,1)
+        self._bg=bg or PS1_BADGE_NEUTRAL_BG
         self._fg=fg or PS1_SILVER
         self.width=dp(20)
         self.bind(texture_size=self._sync_width,pos=self._redraw,size=self._redraw)
@@ -1181,12 +1195,11 @@ class ResultCard(ButtonBehavior, BoxLayout):
             elif r.get("_restock"):
                 Color(*PS1_CYAN); Rectangle(pos=(self.x+dp(3),self.top-dp(2)),
                                              size=(self.width-dp(3),dp(1)))
-            if r["klass"]=="hit":
-                Color(co[0],co[1],co[2],0.55)
-                Line(rectangle=(self.x,self.y,self.width,self.height),width=dp(1))
-            else:
-                Color(1,1,1,0.10)
-                Line(rectangle=(self.x,self.y,self.width,self.height),width=dp(1))
+            # Die Fuellung allein hebt sich nur 1,15:1 vom Hintergrund ab;
+            # die Kante traegt die Grenze (3,8:1 zur Fuellung, Treffer-Gruen
+            # deutlich darueber).
+            Color(*(co if r["klass"]=="hit" else PS1_EDGE))
+            Line(rectangle=(self.x,self.y,self.width,self.height),width=dp(1))
 
     def _build(self):
         r=self.result
@@ -1509,8 +1522,9 @@ class MainUI(FloatLayout):
         self.history=History(); self._scan_t0=0.0; self._scan_done=0
         self._scan_total=0; self._rerender_event=None; self._drain_event=None
         self._resize_event=None; self._placeholder=None; self._last_sig=None
-        self._bg_warn_until=0.0
+        self._bg_warn_until=0.0; self._bg_luecke_warn=0.0
         self._bg_text=None; self._bg_text_at=0.0
+        self._bg_luecke=None; self._bg_luecke_at=0.0
         self._build_ui()
         try:
             threading.Thread(target=self._shop_config_bg,daemon=True).start()
@@ -1710,6 +1724,17 @@ class MainUI(FloatLayout):
         """Deckel fuer das Land des Treffers; AT erbt DE, solange es keinen gibt."""
         if self.max_preis_at is None: return preis_deckel(land,{"DE":self.max_preis})
         return preis_deckel(land,{"DE":self.max_preis,"AT":self.max_preis_at})
+    def _shop_deckel(self,shop,land=None):
+        """Deckel eines Shops: Landesdeckel plus Preis-Klippe.
+
+        Dieselbe Grenze wie im Waechter: ein beobachteter Regalpreis hebt den
+        Deckel an, ein Angebotspreis nicht (``shop_deckel_aus_health``). Ohne
+        Health-Eintrag bleibt es beim Landesdeckel.
+        """
+        deckel=self._deckel(land or self._land_fuer_shop(shop))
+        try: eintrag=health().all().get(shop)
+        except Exception: eintrag=None
+        return shop_deckel_aus_health(deckel,eintrag)
     def _sort_text(self):
         return f"SORT: {self.sort_mode.upper()}"
 
@@ -1866,7 +1891,7 @@ class MainUI(FloatLayout):
             if r["klass"] in ("error","challenge","unavail","parser","chance"): continue
             if r.get("avail_state") in CHANCE_STATES:
                 r["klass"]="chance"; continue
-            deckel=self._deckel(r.get("land"))
+            deckel=self._shop_deckel(r.get("haendler"), r.get("land"))
             r["klass"]=classify(True, r.get("preis"), deckel,
                                 r.get("avail_state"))
         nb=[]
@@ -2040,20 +2065,33 @@ class MainUI(FloatLayout):
         threading.Thread(target=send,daemon=True).start()
         if self.webhook_url:
             def send_web():
-                try: res=sende_webhook_alarm(r,self.settings,title,msg)
+                # Persistenter Weg: einreihen, sofort versuchen, sonst Backoff.
+                try:
+                    if outbox_einreihen(r,title,msg,
+                                        "restock" if r.get("_restock") else "new") is None:
+                        return
+                    outbox_drain(self.settings)
                 except Exception: return
-                if res is None: return
-                ok,info=res
-                self.webhook_status=("OK" if ok else str(info)[:40])
+                st=webhook_status_lesen() or {}
+                if not st: return
+                ok=bool(st.get("ok")); info=str(st.get("status") or "")
+                self.webhook_status=("OK" if ok else info[:40])
                 try: Clock.schedule_once(lambda dt:self._refresh_webhook_status(),0)
                 except Exception: pass
                 if not ok:
                     try:
                         Clock.schedule_once(
-                            lambda dt:self._toast("WEBHOOK: "+str(info)[:24],
+                            lambda dt:self._toast("WEBHOOK: "+info[:24],
                                                   color=PS1_YELLOW),0)
                     except Exception: pass
             threading.Thread(target=send_web,daemon=True).start()
+
+    def _outbox_async(self):
+        """Faellige Outbox-Eintraege im Hintergrund nachziehen (Retry)."""
+        def lauf():
+            try: outbox_drain(self.settings)
+            except Exception: pass
+        threading.Thread(target=lauf,daemon=True).start()
 
     def _webhook_text(self):
         if not self.webhook_url: return "AUS"
@@ -2287,6 +2325,19 @@ class MainUI(FloatLayout):
             wlast.color=farbe if text else PS1_GREY
         self._webhook_refresh=sync_wlast
         sync_wlast(); box.add_widget(wlast)
+        # Ein Dienst, der laeuft, aber nicht scannt, waere sonst unsichtbar:
+        # der letzte Hintergrund-Scan steht hier, gelb nach drei Takten Pause.
+        blast=Label(text="",color=PS1_GREY,font_size=sp(8.5),font_name=SST_FONT,
+                    halign="left",valign="middle",shorten=True,
+                    shorten_from="right",size_hint_y=None,height=dp(16))
+        blast.bind(size=lambda w,*_:setattr(w,"text_size",w.size))
+        luecke=self._bg_luecke_text()
+        alter=self._bg_last_text()
+        if luecke: blast.text=luecke; blast.color=PS1_YELLOW
+        else:
+            blast.text=(f"HINTERGRUND: LETZTER SCAN VOR {alter}" if alter
+                        else "HINTERGRUND: NOCH KEIN SCAN")
+        box.add_widget(blast)
         action("SCHNELLSCAN",lambda: "AN" if self.schnellscan else "AUS",
                self._toggle_schnellscan,PS1_BLUE)
 
@@ -2526,26 +2577,24 @@ class MainUI(FloatLayout):
             if h.get("name")==shop: return str(h.get("land") or "DE")
         return "AT" if str(shop or "").upper().endswith(" AT") else "DE"
 
-    def _badges(self,preis,deckel,offen_seit="",eintrag=None):
+    def _badges(self,preis,deckel,offen_seit=""):
         """Drei kompakte Badges: Preis, Deckel und optional OFFEN SEIT.
 
-        ``eintrag`` ist der Health-Stand des Shops. Nennt er einen Regalpreis,
-        steht im Deckel-Badge der angehobene Wert (900 -> 918) und der Preis
-        faerbt sich wie in der Klassifikation - ein Treffer knapp ueber dem
-        eigenen Limit wirkt damit nicht wie ein Fehler.
+        ``deckel`` kommt aus ``_shop_deckel``, also Landesdeckel plus
+        Preis-Klippe. Das Badge zeigt damit dieselbe Grenze, mit der die
+        Klassifikation rechnet.
         """
-        deckel=shop_deckel_aus_health(deckel,eintrag)
         unter=preis_unter_deckel(preis,deckel)
         if unter is None:
-            p_fg,p_bg=PS1_GREY,(0.10,0.11,0.13,1)
+            p_fg,p_bg=PS1_GREY,PS1_BADGE_NEUTRAL_BG
         elif unter:
-            p_fg,p_bg=PS1_GREEN,(0.03,0.18,0.08,1)
+            p_fg,p_bg=PS1_BADGE_OK_TXT,PS1_BADGE_OK_BG
         else:
-            p_fg,p_bg=PS1_RED,(0.25,0.04,0.04,1)
+            p_fg,p_bg=PS1_BADGE_HIGH_TXT,PS1_BADGE_HIGH_BG
         badges=[(preis_badge_text(preis),p_fg,p_bg),
-                (deckel_badge_text(deckel),PS1_CYAN,(0.04,0.14,0.20,1))]
+                (deckel_badge_text(deckel),PS1_CYAN,PS1_BADGE_DECKEL_BG)]
         if offen_seit:
-            badges.append((offen_seit,PS1_YELLOW,(0.20,0.15,0.03,1)))
+            badges.append((offen_seit,PS1_YELLOW,PS1_BADGE_OFFEN_BG))
         return badges
 
     def _open_shop_detail(self,shop,preis=None,url=None,aktiv=False):
@@ -2707,10 +2756,9 @@ class MainUI(FloatLayout):
         for f in alle[:30]:
             offen=bool(f.get("offen"))
             shop=str(f.get("haendler") or "?")
-            deckel=self._deckel(self._land_fuer_shop(shop))
+            deckel=self._shop_deckel(shop)
             badges=self._badges(f.get("preis"),deckel,
-                                offen_seit_text(f.get("start")) if offen else "",
-                                halle.get(shop))
+                                offen_seit_text(f.get("start")) if offen else "")
             eintraege.append({
                 "farbe":erfolg_farbe(f),"text":erfolg_zeile(f),
                 "hell":offen,"detail":erfolg_abdeckung_text(f),
@@ -2760,13 +2808,12 @@ class MainUI(FloatLayout):
             detail=ereignis_abdeckung_text(
                 e,health_daten=halle,takt=self.auto_interval,
                 ende=naechste.get(i))
-            deckel=self._deckel(self._land_fuer_shop(shop))
+            deckel=self._shop_deckel(shop)
             eintraege.append({
                 "farbe":PS1_GREEN if neu else PS1_SILVER,
                 "text":event_zeile(e),"hell":neu,"detail":detail,
                 "tag":tages_key(e.get("ts")),"aktiv":aktiv,
-                "badges":self._badges(e.get("preis"),deckel,offen_seit,
-                                      halle.get(shop)),
+                "badges":self._badges(e.get("preis"),deckel,offen_seit),
                 "on_tap":(lambda e=e: self._open_shop_detail(
                     e.get("haendler"),e.get("preis"),e.get("url"),
                     e.get("typ")=="verfuegbar")),
@@ -3008,7 +3055,9 @@ class MainUI(FloatLayout):
                 if not isinstance(r,dict) or not r.get("haendler"): continue
                 try:
                     if r.get("klass") not in ("error","challenge","unavail","parser"):
-                        r["klass"]=classify(True,r.get("preis"),self._deckel(r.get("land")))
+                        r["klass"]=classify(True,r.get("preis"),
+                                            self._shop_deckel(r.get("haendler"),
+                                                              r.get("land")))
                     self.scanned[r["haendler"]]=r
                 except Exception: continue
         if voll:
@@ -3055,6 +3104,27 @@ class MainUI(FloatLayout):
         except Exception: pass
         return self._bg_text
 
+    def _bg_luecke_text(self):
+        """Hinweis, wenn der Hintergrund laenger als drei Takte nicht scannte.
+
+        Getrennt vom Wachhund: ``wach_ts`` belegt nur, dass der Dienst laeuft;
+        ob er scannt, sagt ``ts``. Der Dateistand wird hoechstens einmal pro
+        Minute gelesen.
+        """
+        jetzt=time.time()
+        if jetzt-self._bg_luecke_at<60: return self._bg_luecke
+        self._bg_luecke_at=jetzt; self._bg_luecke=None
+        try:
+            with open(os.path.join(data_dir(),BG_STATUS_FILE),"r",encoding="utf-8") as f:
+                d=json.load(f)
+        except Exception: return None
+        luecke=bg_scan_luecke(d,jetzt,self.auto_interval)
+        if luecke:
+            text=f"BG SEIT {self._bg_alter_text(jetzt-luecke['alter'])} OHNE SCAN"
+            grund=str(luecke.get("grund") or "")
+            self._bg_luecke=text+(f" \u00b7 {grund}" if grund else "")
+        return self._bg_luecke
+
     def _warn_if_bg_stale(self):
         """Wachhund: toter Dienst warnt, bewusste Pause nicht."""
         if not self.auto_scan: return
@@ -3062,6 +3132,11 @@ class MainUI(FloatLayout):
             with open(os.path.join(data_dir(),BG_STATUS_FILE),"r",encoding="utf-8") as f:
                 d=json.load(f)
         except Exception: return
+        # Laeuft der Dienst, scannt aber nicht, ist das ein eigener Hinweis.
+        luecke=self._bg_luecke_text()
+        if luecke and time.time()>=self._bg_luecke_warn:
+            self._bg_luecke_warn=time.time()+3600
+            self._toast(luecke,color=PS1_YELLOW)
         wach=bg_wachhund(d,time.time(),self.auto_interval)
         zustand=wach.get("zustand"); alter=wach.get("alter")
         if zustand=="pausiert":
@@ -3310,7 +3385,8 @@ class MainUI(FloatLayout):
             for marke in ("_prev","_is_new","_restock"):
                 if marke in alt: r[marke]=alt[marke]
             if r.get("klass") not in ("error","challenge","unavail","parser","chance"):
-                r["klass"]=classify(True,r.get("preis"),self._deckel(r.get("land")),
+                r["klass"]=classify(True,r.get("preis"),
+                                    self._shop_deckel(name,r.get("land")),
                                     r.get("avail_state"))
             self.scanned[name]=r
             # Der bestaetigte Stand wird sofort verarbeitet, nicht erst beim
@@ -3331,7 +3407,7 @@ class MainUI(FloatLayout):
         self._update_radar_hud()
         try:
             if r["klass"] not in ("error","challenge","unavail","parser","chance"):
-                r["klass"]=classify(True,r["preis"],self._deckel(r.get("land")),
+                r["klass"]=classify(True,r["preis"],self._shop_deckel(name,r.get("land")),
                                     r.get("avail_state"))
             prev=self.history.get_last(name)
             vorher_av=self.history.get_verfuegbar(name)
@@ -3396,6 +3472,8 @@ class MainUI(FloatLayout):
             self.history.flush()
         except Exception as e:
             print(f"[History] Runde: {e}")
+        # Was beim Senden scheiterte, holt die Outbox hier nach.
+        self._outbox_async()
         # Bei Treffern keinen kompletten Karten-Neubau mitten in den letzten
         # Radar-Frame legen; der geplante Throttle-Render uebernimmt.
         if hits: self._rerender_throttled()
@@ -3480,6 +3558,7 @@ class PS5ProApp(App):
             ui._refresh_insets()
             ui._bg_merge()
             ui._warn_if_bg_stale()
+            ui._outbox_async()
             # Im Hintergrund kann das Fenster zugegangen sein: erst die
             # Automatik pruefen, damit keine kurze Runde mehr startet.
             ui._fenster_pruefen()
