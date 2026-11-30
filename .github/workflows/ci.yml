@@ -1,7 +1,7 @@
-# Prueft jeden Push und Pull Request: Shop-Konfiguration, Logiktests, den
-# Kivy-Smoke-Test in mehreren Fenstergroessen (Hoch- und Querformat) und den
-# Waechter-Container (Build plus Import), damit Layout- und Containerfehler
-# vor dem Release auffallen.
+# Prueft jeden Push und Pull Request: Shop-Konfiguration, Logiktests (auch
+# unter Windows), den Kivy-Smoke-Test in mehreren Fenstergroessen (Hoch- und
+# Querformat) und den Waechter-Container (Build plus Import), damit Layout-
+# und Containerfehler vor dem Release auffallen.
 # Der Release-Workflow (.github/workflows/release.yml) wiederholt die Gates
 # zusaetzlich vor dem APK-Build.
 name: CI
@@ -63,6 +63,30 @@ jobs:
           set -euo pipefail
           python tools/check_hilfe_specs.py
           python -m unittest discover -s support_app/tests -v
+
+  # Die Logiktests laufen zusaetzlich auf Windows: Nur dort greifen die
+  # Windows-Zweige von Datei-Locking und Wache (EACCES-Schonfrist,
+  # Prozesspruefung) mit echtem Plattformverhalten statt mit einer Attrappe.
+  windows-checks:
+    name: Logiktests unter Windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Python 3.11.9
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11.9"
+
+      # Sonst schreibt Python in die Windows-Pipe mit der Locale-Codepage
+      # (cp1252); Testnamen und Fehlermeldungen enthalten Umlaute und Euro.
+      - name: Logiktests
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          python -c "import sys; assert sys.platform == 'win32', sys.platform"
+          python tools/selftest.py
 
   watcher-container:
     name: Cloud-Waechter Container
